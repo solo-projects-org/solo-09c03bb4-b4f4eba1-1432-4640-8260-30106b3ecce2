@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}登记航次 · 码头水尺复核{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('main.voyages') }}">← 返回航次列表</a></p>
+
+<div class="card">
+  <h2>逐航次录入卸前 / 卸后水尺数据</h2>
+  {% if error %}
+    <div class="alert error"><span class="ico">✕</span><span>{{ error }}</span></div>
+  {% endif %}
+  <form method="post" action="{{ url_for('main.voyage_create') }}">
+    <div class="form-row">
+      <div class="field">
+        <label for="voyage_code">航次号<span class="req">*</span></label>
+        <input id="voyage_code" name="voyage_code" type="text" required
+               value="{{ form.get('voyage_code', '') if form else '' }}" placeholder="如 DEMO-2026-001" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="ship_name">船名<span class="req">*</span></label>
+        <input id="ship_name" name="ship_name" type="text" required
+               value="{{ form.get('ship_name', '') if form else '' }}" placeholder="如 海澜轮" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="operator">登记计量员</label>
+        <input id="operator" name="operator" type="text"
+               value="{{ form.get('operator', '') if form else '' }}" placeholder="如 张计量" autocomplete="off">
+      </div>
+    </div>
+    <div class="field">
+      <label for="remark">备注</label>
+      <input id="remark" name="remark" type="text" value="{{ form.get('remark', '') if form else '' }}"
+             placeholder="可选，如装卸泊位、货种等" autocomplete="off">
+    </div>
+
+    <fieldset class="reading pre">
+      <legend>卸前（装货完成 / 卸货开始前）</legend>
+      <div class="form-row">
+        <div class="field">
+          <label for="pre_draft">已校正吃水（米）<span class="req">*</span></label>
+          <input id="pre_draft" name="pre_draft" type="number" step="0.001" min="0" required
+                 value="{{ form.get('pre_draft', '') if form else '' }}" placeholder="如 11.500">
+          <div class="help">已经过吃水校正（拱垂/密度等）后的读数</div>
+        </div>
+        <div class="field">
+          <label for="pre_density">实测水密度（吨/立方米）<span class="req">*</span></label>
+          <input id="pre_density" name="pre_density" type="number" step="0.0001" min="0" required
+                 value="{{ form.get('pre_density', '1.025') if form else '1.025' }}">
+        </div>
+        <div class="field">
+          <label for="pre_noncargo">非货物总重（吨）<span class="req">*</span></label>
+          <input id="pre_noncargo" name="pre_noncargo" type="number" step="0.01" min="0" required
+                 value="{{ form.get('pre_noncargo', '') if form else '' }}" placeholder="船体常数+燃油+淡水+物料+压载等">
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset class="reading post">
+      <legend>卸后（卸货完成后）</legend>
+      <div class="form-row">
+        <div class="field">
+          <label for="post_draft">已校正吃水（米）<span class="req">*</span></label>
+          <input id="post_draft" name="post_draft" type="number" step="0.001" min="0" required
+                 value="{{ form.get('post_draft', '') if form else '' }}" placeholder="如 6.500">
+        </div>
+        <div class="field">
+          <label for="post_density">实测水密度（吨/立方米）<span class="req">*</span></label>
+          <input id="post_density" name="post_density" type="number" step="0.0001" min="0" required
+                 value="{{ form.get('post_density', '1.025') if form else '1.025' }}">
+        </div>
+        <div class="field">
+          <label for="post_noncargo">非货物总重（吨）<span class="req">*</span></label>
+          <input id="post_noncargo" name="post_noncargo" type="number" step="0.01" min="0" required
+                 value="{{ form.get('post_noncargo', '') if form else '' }}">
+        </div>
+      </div>
+    </fieldset>
+
+    <div class="formula">
+      计算口径：D_插 = 表内线性插值；D_校 = D_插 × ρ实测 / 1.025；货物净重 = D_校 − 非货物总重；
+      卸货量 = 卸前货物净重 − 卸后货物净重。吃水超出表界将拒算。
+    </div>
+
+    <div class="actions">
+      <button class="btn btn-primary" type="submit">保存并查数</button>
+      <a class="btn btn-ghost" href="{{ url_for('main.voyages') }}">取消</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

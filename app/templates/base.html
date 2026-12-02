@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}码头水尺复核系统{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="{{ url_for('main.index') }}">
+    <span class="logo">⚓</span>
+    <span>
+      <h1>码头水尺复核系统</h1>
+      <p class="sub">同一艘船 · 各航次卸貨量复核 · 表版可追溯</p>
+    </span>
+  </a>
+  <nav class="nav">
+    <a href="{{ url_for('main.index') }}" class="{{ 'active' if request.endpoint == 'main.index' else '' }}">仪表盘</a>
+    <a href="{{ url_for('main.voyages') }}" class="{{ 'active' if request.endpoint and request.endpoint.startswith('main.voyage') else '' }}">航次</a>
+    <a href="{{ url_for('main.handovers') }}" class="{{ 'active' if request.endpoint and request.endpoint.startswith('main.handover') else '' }}">交接记录</a>
+    <a href="{{ url_for('main.tables') }}" class="{{ 'active' if request.endpoint and request.endpoint.startswith('main.table') else '' }}">水尺表</a>
+    <a href="{{ url_for('main.switches') }}" class="{{ 'active' if request.endpoint == 'main.switches' else '' }}">换表流程</a>
+    <a href="{{ url_for('main.lookup') }}" class="{{ 'active' if request.endpoint == 'main.lookup' else '' }}">单舷查数</a>
+  </nav>
+  <span class="spacer"></span>
+  <span class="density-tag">标定密度 1.025 t/m³</span>
+</header>
+
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes">
+        {% for category, message in messages %}
+          <div class="alert {{ category }}" role="alert">
+            <span class="ico">
+              {% if category == 'success' %}✓{% elif category == 'error' %}✕{% elif category == 'warning' %}!{% else %}ℹ{% endif %}
+            </span>
+            <span>{{ message }}</span>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  码头水尺复核系统 · 插值口径：表内线性插值 → 实测/标定密度比换算 → 扣非货物总重 → 卸前减卸后 ·
+  数据保存于 SQLite（METRO_DB） · 交接按当时生效表版固化快照
+</footer>
+</body>
+</html>

@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}表版 {{ table.version_no }} · 水尺复核{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('main.tables') }}">← 返回水尺表列表</a></p>
+
+<div class="card">
+  <h2>
+    表版 {{ table.version_no }}
+    <span class="badge {{ table.status }}">
+      {{ {'active':'生效中','pending':'待生效','superseded':'已被替代','rolled_back':'已退回','discarded':'已作废'}.get(table.status, table.status) }}
+    </span>
+  </h2>
+  <dl class="kv">
+    <dt>表 ID</dt><dd>#{{ table.id }}</dd>
+    <dt>来源文件</dt><dd>{{ table.source_filename or '—' }}</dd>
+    <dt>标定水密度</dt><dd>{{ table.density_cal | f4 }} 吨/立方米</dd>
+    <dt>吃水表界</dt><dd>{{ table.draft_min | f2 }} m ～ {{ table.draft_max | f2 }} m（超出即拒算）</dd>
+    <dt>数据点数</dt><dd>{{ table.row_count }} 行（线性插值）</dd>
+    <dt>SHA-256</dt><dd class="small mono">{{ table.sha256 or '—' }}</dd>
+    <dt>备注</dt><dd>{{ table.note or '—' }}</dd>
+    <dt>登记时间</dt><dd>{{ table.created_at }}</dd>
+    <dt>生效时间</dt><dd>{{ table.activated_at or '—' }}</dd>
+    <dt>关闭时间</dt><dd>{{ table.closed_at or '—' }}</dd>
+    <dt>引用情况</dt><dd>当前/历史航次 {{ use_counts.voyages }} 个；交接快照 {{ use_counts.handovers }} 条</dd>
+  </dl>
+  <div class="actions" style="margin-top:16px">
+    <a class="btn btn-primary" href="{{ url_for('main.lookup', table_id=table.id) }}">用此表单舷查数</a>
+    <a class="btn btn-outline" href="{{ url_for('main.voyage_new') }}">登记航次</a>
+    {% if table.status == 'pending' %}
+      <a class="btn btn-success" href="{{ url_for('main.switches') }}">去办理换表生效</a>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2>表内对照数据（线性插值基准）</h2>
+  <div class="table-wrap" style="max-height:560px; overflow-y:auto">
+    <table class="data">
+      <thead><tr><th class="num">序号</th><th class="num">吃水 d (m)</th><th class="num">排水量 D₀ (t)</th></tr></thead>
+      <tbody>
+      {% for r in rows %}
+        <tr>
+          <td class="num muted">{{ r.seq }}</td>
+          <td class="num strong">{{ r.draft | f2 }}</td>
+          <td class="num">{{ r.displacement | f2 }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if events %}
+<div class="card">
+  <h2>相关换表事件</h2>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>事件 #</th><th>状态</th><th>时间</th><th>说明 / 失败原因</th></tr></thead>
+      <tbody>
+      {% for e in events %}
+        <tr>
+          <td>{{ e.id }}</td>
+          <td><span class="badge {{ e.status }}">{{ {'prepared':'待生效','effective':'已生效','rolled_back':'已退回','cancelled':'已撤回'}.get(e.status, e.status) }}</span></td>
+          <td class="small">{{ e.created_at }}</td>
+          <td class="small">{{ e.reason or '' }}{% if e.fail_message %}<br><span style="color:var(--err)">{{ e.fail_voyage_code }}：{{ e.fail_message }}</span>{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

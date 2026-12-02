@@ -1,0 +1,164 @@
+{% extends "base.html" %}
+{% block title %}航次 {{ v.voyage_code }} · 水尺复核{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('main.voyages') }}">← 返回航次列表</a></p>
+
+<div class="card">
+  <h2>
+    航次 {{ v.voyage_code }}
+    <span class="muted" style="font-weight:400;font-size:15px">{{ v.ship_name }}</span>
+    {% if v.status == 'handed_over' %}<span class="badge handed_over">已交接</span>
+    {% elif result and result.ok %}<span class="badge open">未交接 · 可交接</span>
+    {% else %}<span class="badge rolled_back">未交接 · 拒算</span>{% endif %}
+  </h2>
+  <dl class="kv" style="grid-template-columns: max-content 1fr max-content 1fr">
+    <dt>航次 ID</dt><dd>#{{ v.id }}</dd>
+    <dt>登记计量员</dt><dd>{{ v.operator or '—' }}</dd>
+    <dt>当前出数表版</dt>
+    <dd>{% if v.table_version_no %}<a href="{{ url_for('main.table_detail', table_id=v.table_id) }}">{{ v.table_version_no }}</a>{% else %}—{% endif %}</dd>
+    <dt>登记时间</dt><dd>{{ v.created_at }}</dd>
+    <dt>最近更新</dt><dd>{{ v.updated_at }}</dd>
+    <dt>交接时间</dt><dd>{{ v.handed_at or '—' }}</dd>
+    <dt>备注</dt><dd>{{ v.remark or '—' }}</dd>
+  </dl>
+</div>
+
+{% if handover %}
+<div class="result-hero">
+  <span>交接固化卸货量</span>
+  <span class="big">{{ handover.discharge | f2 }}</span><span class="unit">吨</span>
+  <span class="badge handed_over">已按表版 {{ handover.version_no }} 交接锁定</span>
+  <a class="btn btn-outline btn-sm" href="{{ url_for('main.handover_detail', handover_id=handover.id) }}">查看交接快照 / 回查两次排水量 →</a>
+</div>
+{% endif %}
+
+{% if result %}
+  {% if result.ok %}
+  <div class="result-hero">
+    <span>本次查算卸货量（{{ result.version_no }}）</span>
+    <span class="big">{{ result.discharge | f2 }}</span><span class="unit">吨</span>
+    <span class="small muted">= 卸前货物净重 {{ result.phases.pre.cargo_weight | f2 }} − 卸后货物净重 {{ result.phases.post.cargo_weight | f2 }}</span>
+  </div>
+  {% else %}
+  <div class="alert error">
+    <span class="ico">✕</span>
+    <span><b>拒算：</b>{{ result.errors | join('；') }}<br>
+      请在下方修正录入数据后重新查数；该航次当前不能交接，换表生效时也会因此阻断整次换表。</span>
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <h2>两舷计算明细</h2>
+    <div class="formula">
+      卸货量 = [ D₀(吃水插值) × ρ实测/ρ标定 − W非货 ]<sub>卸前</sub>
+      − [ D₀ × ρ实测/ρ标定 − W非货 ]<sub>卸后</sub>
+    </div>
+    <div class="table-wrap">
+      <table class="data">
+        <thead>
+        <tr>
+          <th>舷侧</th><th class="num">已校正吃水(m)</th><th class="num">实测密度<br>(t/m³)</th>
+          <th class="num">密度比<br>ρ测/1.025</th><th class="num">表插排水量 D₀(t)</th>
+          <th class="num">换算排水量 D(t)</th><th class="num">非货物总重 W(t)</th>
+          <th class="num">货物净重(t)</th><th>状态</th>
+        </tr>
+        </thead>
+        <tbody>
+        {% for phase, label in [('pre','卸前'), ('post','卸后')] %}
+          {% set p = result.phases[phase] %}
+          <tr>
+            <td><b>{{ label }}</b></td>
+            <td class="num">{{ p.draft | f3 if p.draft is not none else '—' }}</td>
+            <td class="num">{{ p.density_meas | f4 if p.density_meas is not none else '—' }}</td>
+            <td class="num">{{ p.ratio | f6 if p.ratio is not none else '—' }}</td>
+            <td class="num">{{ p.disp_table | f2 if p.disp_table is not none else '—' }}</td>
+            <td class="num strong">{{ p.disp_corrected | f2 if p.disp_corrected is not none else '—' }}</td>
+            <td class="num">{{ p.non_cargo | f2 if p.non_cargo is not none else '—' }}</td>
+            <td class="num discharge">{{ p.cargo_weight | f2 if p.cargo_weight is not none else '—' }}</td>
+            <td>{% if p.ok %}<span class="badge active">正常</span>{% else %}<span class="badge rolled_back">拒算</span>{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if not result.ok %}
+      <div class="notice err" style="margin-top:12px">
+        越界的吃水点不会外推：例如吃水超过表内最大吃水或小于最小吃水时，系统直接拒算该舷，而不是猜测表外数值。
+      </div>
+    {% endif %}
+  </div>
+{% endif %}
+
+{% if v.status == 'open' %}
+<div class="card">
+  <h2>修正录入并重新查数</h2>
+  <form method="post" action="{{ url_for('main.voyage_update', voyage_id=v.id) }}">
+    <div class="form-row-2">
+      {% for phase, label in [('pre','卸前'), ('post','卸后')] %}
+      {% set r = readings.get(phase) %}
+      <div>
+        <fieldset class="reading {{ 'pre' if phase == 'pre' else 'post' }}" style="margin-bottom:0">
+          <legend>{{ label }}数据</legend>
+          <div class="field">
+            <label for="{{ phase }}_draft">已校正吃水（米）</label>
+            <input id="{{ phase }}_draft" name="{{ phase }}_draft" type="number" step="0.001" min="0" required
+                   value="{{ r.draft if r else '' }}">
+          </div>
+          <div class="field">
+            <label for="{{ phase }}_density">实测水密度（吨/立方米）</label>
+            <input id="{{ phase }}_density" name="{{ phase }}_density" type="number" step="0.0001" min="0" required
+                   value="{{ r.density_meas if r else '1.025' }}">
+          </div>
+          <div class="field">
+            <label for="{{ phase }}_noncargo">非货物总重（吨）</label>
+            <input id="{{ phase }}_noncargo" name="{{ phase }}_noncargo" type="number" step="0.01" min="0" required
+                   value="{{ r.non_cargo if r else '' }}">
+          </div>
+        </fieldset>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="actions" style="margin-top:16px">
+      <button class="btn btn-primary" type="submit">保存修改并重新查数</button>
+    </div>
+  </form>
+</div>
+
+<div class="card" style="border-color:#bfe3cd">
+  <h2>办理交接 <span class="hint">交接按当前生效表 {{ v.table_version_no }} 办理并锁定快照</span></h2>
+  {% if result and result.ok %}
+  <form method="post" action="{{ url_for('main.voyage_handover', voyage_id=v.id) }}"
+        onsubmit="return confirm('确认办理航次 {{ v.voyage_code }} 的交接？\n交接后将锁定表版 {{ v.table_version_no }}、两次排水量与卸货量，后续换表不再改变本记录。');">
+    <div class="form-row-2">
+      <div class="field">
+        <label for="operator">交接经办人</label>
+        <input id="operator" name="operator" type="text" value="{{ v.operator or '' }}" placeholder="码头计量员姓名">
+      </div>
+      <div class="field">
+        <label for="note">交接备注</label>
+        <input id="note" name="note" type="text" placeholder="可选">
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn btn-success" type="submit">✔ 确认交接（固化表版与数据）</button>
+      <span class="small muted">交接前可反复修正、查数；交接后记录只读。</span>
+    </div>
+  </form>
+  {% else %}
+  <div class="alert error"><span class="ico">✕</span><span>当前查数未通过（存在拒算项），暂不能交接。请先修正数据使两舷均可换算。</span></div>
+  {% endif %}
+</div>
+{% else %}
+<div class="card">
+  <h2>本航次已交接，记录已锁定</h2>
+  <p class="muted">交接时间 {{ v.handed_at }}。如需更正，请按码头管理制度另行走冲销/新航次流程；系统保留交接当时的表版号、
+    卸前/卸后两次排水量与卸货量，可在
+    <a href="{{ url_for('main.handover_detail', handover_id=v.handover_id) }}">交接记录详情</a> 回查。</p>
+</div>
+{% endif %}
+
+<div class="actions">
+  <a class="btn btn-ghost" href="{{ url_for('main.voyages') }}">返回航次列表</a>
+  <a class="btn btn-outline" href="{{ url_for('main.lookup', table_id=v.table_id or 0) }}">用当前表做单舷查数</a>
+</div>
+{% endblock %}

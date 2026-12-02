@@ -1,0 +1,23 @@
+services:
+  web:
+    build: .
+    image: metro-draft-verifier:latest
+    container_name: metro-draft-web
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 底数文件放在挂载卷中，容器重建后数据不丢
+      METRO_DB: /app/data/metrology.db
+      TZ: Asia/Shanghai
+    volumes:
+      # 宿主 ./data 保存 SQLite 数据库，可直接用 sqlite3 回查
+      - ./data:/app/data
+      # 样例水尺表只读挂载，便于试跑；镜像内也自带一份
+      - ./samples:/app/samples:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 10s

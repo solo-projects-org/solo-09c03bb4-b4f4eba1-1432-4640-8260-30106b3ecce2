@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}水尺表版 · 码头水尺复核{% endblock %}
+{% block content %}
+
+<div class="section-head">
+  <h2>水尺表版本（船方吃水-排水量对照）</h2>
+  <a class="btn btn-outline btn-sm" href="{{ url_for('main.switches') }}">换表流程 →</a>
+</div>
+
+<div class="card">
+  <h2>上传 / 登记水尺表 CSV <span class="hint">标定水密度默认 1.025 t/m³</span></h2>
+  <form method="post" action="{{ url_for('main.table_upload') }}" enctype="multipart/form-data">
+    <div class="form-row">
+      <div class="field">
+        <label for="version_no">表版号</label>
+        <input id="version_no" name="version_no" type="text" placeholder="留空自动生成 T-00x" autocomplete="off">
+        <div class="help">建议填写船方表号或生效日期，如 V1-2026-03</div>
+      </div>
+      <div class="field">
+        <label for="density_cal">标定水密度（吨/立方米）</label>
+        <input id="density_cal" name="density_cal" type="number" step="0.0001" value="1.025" required>
+        <div class="help">船方排水量表的标准密度，本项目标定为 1.025</div>
+      </div>
+      <div class="field">
+        <label for="note">备注</label>
+        <input id="note" name="note" type="text" placeholder="如：船方 2026-11 版 hydrostatic table" autocomplete="off">
+      </div>
+    </div>
+    <div class="field">
+      <label for="csv_file">CSV 对照文件<span class="req">*</span></label>
+      <input id="csv_file" name="csv_file" type="file" accept=".csv,text/csv" required>
+      <div class="help">
+        需含两列：吃水（米，表头可写“吃水(m)/吃水(米)/draft”）与排水量（吨，可写“排水量(t)/displacement”）；
+        支持 UTF-8 / GBK 编码，表头前允许有说明行。吃水必须升序或可被排序，至少 2 个数据点。
+      </div>
+    </div>
+    <div class="notice">
+      规则：系统中<b>没有生效表</b>时，上传的第一份表直接成为底数（生效）；已有生效表时，上传新表即自动建立
+      <b>“准备换表”</b>事件——新表暂不生效，准备期间登记航次、查数、交接仍按原表办理，
+      直到在“换表流程”中执行生效且全部未交接航次校验通过。
+    </div>
+    <div class="actions">
+      <button class="btn btn-primary" type="submit">上传并登记</button>
+      <a class="btn btn-ghost" href="{{ url_for('main.switches') }}">查看换表流程</a>
+    </div>
+  </form>
+</div>
+
+<div class="card" style="padding:0; overflow:hidden">
+  <div class="table-wrap" style="border:none; border-radius:0">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>ID</th><th>表版号</th><th>状态</th><th class="num">标定密度</th>
+          <th class="num">表界(m)</th><th class="num">数据点</th><th>来源文件</th>
+          <th class="num">引用航次</th><th class="num">交接快照</th><th>登记时间</th><th></th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for t in tables %}
+        <tr>
+          <td>{{ t.id }}</td>
+          <td><a href="{{ url_for('main.table_detail', table_id=t.id) }}"><b>{{ t.version_no }}</b></a>
+              {% if t.note %}<div class="small muted">{{ t.note }}</div>{% endif %}</td>
+          <td><span class="badge {{ t.status }}">
+            {{ {'active':'生效中','pending':'待生效','superseded':'已被替代','rolled_back':'已退回','discarded':'已作废'}.get(t.status, t.status) }}
+          </span></td>
+          <td class="num">{{ t.density_cal | f4 }}</td>
+          <td class="num">{{ t.draft_min | f2 }} ~ {{ t.draft_max | f2 }}</td>
+          <td class="num">{{ t.row_count }}</td>
+          <td class="small">{{ t.source_filename or '—' }}</td>
+          <td class="num">{{ t.voyage_use_count }}</td>
+          <td class="num">{{ t.handover_use_count }}</td>
+          <td class="small">{{ t.created_at }}</td>
+          <td><a class="btn btn-outline btn-sm" href="{{ url_for('main.table_detail', table_id=t.id) }}">查看表内数据</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="11" class="muted" style="text-align:center;padding:30px">
+          还没有水尺表，请上传首版 CSV 作为底数（样例见 <code>samples/table_v1_base.csv</code>）
+        </td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if pending %}
+<div class="alert warning">
+  <span class="ico">!</span>
+  <span>当前存在待生效换表事件 #{{ pending.id }}（新表 ID {{ pending.new_table_id }}）。
+    <a href="{{ url_for('main.switches') }}">前往办理 →</a></span>
+</div>
+{% endif %}
+{% endblock %}

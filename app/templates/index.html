@@ -1,0 +1,151 @@
+{% extends "base.html" %}
+{% block title %}仪表盘 · 码头水尺复核{% endblock %}
+{% block content %}
+
+<div class="grid grid-4">
+  <div class="stat">
+    <div class="label">当前生效表版</div>
+    {% if active %}
+      <div class="value small">{{ active.version_no }}</div>
+      <div class="meta">
+        <span class="badge active">生效中</span>
+        表界 {{ active.draft_min | f2 }}–{{ active.draft_max | f2 }} m · {{ active.row_count }} 点
+      </div>
+    {% else %}
+      <div class="value small muted">尚未上传</div>
+      <div class="meta"><a href="{{ url_for('main.tables') }}">上传首版水尺表 →</a></div>
+    {% endif %}
+  </div>
+  <div class="stat">
+    <div class="label">航次总数</div>
+    <div class="value">{{ stats.voyage_total }}</div>
+    <div class="meta">未交接 {{ stats.voyage_open }} · 已交接 {{ stats.voyage_handed }}</div>
+  </div>
+  <div class="stat">
+    <div class="label">交接记录</div>
+    <div class="value">{{ stats.handover_total }}</div>
+    <div class="meta">每条均固化表版号与两次排水量</div>
+  </div>
+  <div class="stat">
+    <div class="label">换表事件</div>
+    <div class="value">{{ stats.switch_effective }} 生效 / {{ stats.switch_rolled_back }} 退回</div>
+    <div class="meta">
+      {% if stats.switch_prepared %}<span class="badge pending">{{ stats.switch_prepared }} 个待生效</span>{% else %}无待办换表{% endif %}
+    </div>
+  </div>
+</div>
+
+{% if pending %}
+<div class="card" style="border-color:#f0d9a8; background:linear-gradient(120deg,#fffaf0,#fff)">
+  <h2>⚠ 换表准备进行中
+    <span class="hint">新表 {{ pending.new_table_id }} 已登记，尚未生效；业务仍按原表办理</span>
+  </h2>
+  <p>
+    待生效新表版号：<b>{{ pending.new_version_no if pending.new_version_no else '#' ~ pending.new_table_id }}</b>
+    （事件 #{{ pending.id }}，准备于 {{ pending.created_at }}）。
+    生效时将对<b>所有未交接航次</b>按新表批量出数；若有任一航次吃水超出新表界或无法换算，
+    整次换表自动退回，继续使用原表。
+  </p>
+  <div class="actions">
+    <a class="btn btn-primary" href="{{ url_for('main.switches') }}">前往办理换表生效 / 退回</a>
+    <a class="btn btn-outline" href="{{ url_for('main.voyage_new') }}">照常登记航次</a>
+    <a class="btn btn-ghost" href="{{ url_for('main.lookup') }}">单舷查数</a>
+  </div>
+</div>
+{% endif %}
+
+<div class="grid grid-2">
+  <div class="card">
+    <h2>最近航次 <span class="hint"><a href="{{ url_for('main.voyages') }}">全部 →</a></span></h2>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>航次号</th><th>船名</th><th>状态</th><th>表版</th><th class="num">卸货量(t)</th></tr></thead>
+        <tbody>
+        {% for v in recent_voyages %}
+          <tr>
+            <td><a href="{{ url_for('main.voyage_detail', voyage_id=v.id) }}"><b>{{ v.voyage_code }}</b></a></td>
+            <td>{{ v.ship_name }}</td>
+            <td>
+              {% if v.status == 'handed_over' %}<span class="badge handed_over">已交接</span>
+              {% elif v.calc_ok %}<span class="badge open">未交接</span>
+              {% else %}<span class="badge rolled_back">拒算</span>{% endif %}
+            </td>
+            <td class="small">{{ v.table_version_no or '—' }}</td>
+            <td class="num discharge">{{ v.discharge | f2 if v.discharge is not none else '拒算' }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="muted" style="text-align:center;padding:26px">还没有航次，<a href="{{ url_for('main.voyage_new') }}">登记第一趟航次</a></td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="actions" style="margin-top:14px">
+      <a class="btn btn-primary" href="{{ url_for('main.voyage_new') }}">＋ 登记航次（卸前/卸后录入）</a>
+      <a class="btn btn-outline" href="{{ url_for('main.tables') }}">上传水尺表 CSV</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>最近交接 <span class="hint"><a href="{{ url_for('main.handovers') }}">回查全部 →</a></span></h2>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>交接时间</th><th>航次</th><th>表版</th><th class="num">卸货量(t)</th></tr></thead>
+        <tbody>
+        {% for h in recent_handovers %}
+          <tr>
+            <td class="small">{{ h.handed_at }}</td>
+            <td><a href="{{ url_for('main.handover_detail', handover_id=h.id) }}">{{ h.voyage_code }}</a></td>
+            <td><a href="{{ url_for('main.table_detail', table_id=h.table_id) }}">{{ h.version_no }}</a></td>
+            <td class="num discharge">{{ h.discharge | f2 }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4" class="muted" style="text-align:center;padding:26px">暂无交接记录</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <h3>最近换表事件</h3>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>#</th><th>新表 → 原表</th><th>状态</th><th>时间</th></tr></thead>
+        <tbody>
+        {% for e in recent_events %}
+          <tr>
+            <td>{{ e.id }}</td>
+            <td class="small">{{ e.new_version_no or ('#' ~ e.new_table_id) }} → {{ e.old_version_no or '—' }}</td>
+            <td>
+              {% set st = e.status %}
+              <span class="badge {{ st }}">{{ {'prepared':'待生效','effective':'已生效','rolled_back':'已退回','cancelled':'已撤回'}.get(st, st) }}</span>
+            </td>
+            <td class="small">{{ e.created_at }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4" class="muted" style="text-align:center;padding:18px">暂无换表事件</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="actions" style="margin-top:14px">
+      <a class="btn btn-outline" href="{{ url_for('main.switches') }}">换表流程办理</a>
+      <a class="btn btn-ghost" href="{{ url_for('main.lookup') }}">水尺查数</a>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>试跑指引（Docker Compose 样例）</h2>
+  <p class="small muted" style="margin-top:0">
+    仓库自带三份样例表与一键演示脚本：<code>samples/table_v1_base.csv</code>（首版底数）、
+    <code>samples/table_v2_revised.csv</code>（修订新表，可成功换表）、
+    <code>samples/table_v3_narrow_bad.csv</code>（表界较窄，会触发“有一趟无法换算 → 退回换表”）。
+  </p>
+  <div class="formula">
+    docker compose up -d --build &nbsp;→&nbsp; http://localhost:8000 &nbsp;→&nbsp; ./scripts/demo.sh
+  </div>
+  <p class="small">
+    <code>scripts/seed_demo.py</code> 会灌入“首表生效 → 航次 001 交接（锁定 V1）→ 准备 V2 → 航次 002 登记 →
+    V2 生效、002 按新表重算 → 准备窄表 V3 → 航次 003 吃水越界 → 换表自动退回、仍用 V2”的完整链路；
+    <code>scripts/selftest_http.py</code> 会对运行中的网页做 HTTP 端到端自测。
+  </p>
+</div>
+{% endblock %}

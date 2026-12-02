@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}航次列表 · 码头水尺复核{% endblock %}
+{% block content %}
+
+<div class="section-head">
+  <h2>航次复核（同一艘船各航次）</h2>
+  <a class="btn btn-primary" href="{{ url_for('main.voyage_new') }}">＋ 登记航次</a>
+</div>
+
+<div class="actions" style="margin-bottom:14px">
+  <div class="pill-tabs">
+    <a href="{{ url_for('main.voyages', status='all') }}" class="{{ 'active' if status == 'all' else '' }}">全部</a>
+    <a href="{{ url_for('main.voyages', status='open') }}" class="{{ 'active' if status == 'open' else '' }}">未交接</a>
+    <a href="{{ url_for('main.voyages', status='handed_over') }}" class="{{ 'active' if status == 'handed_over' else '' }}">已交接</a>
+  </div>
+  <span class="small muted">共 {{ voyages | length }} 趟</span>
+</div>
+
+<div class="card" style="padding:0; overflow:hidden">
+  <div class="table-wrap" style="border:none">
+    <table class="data">
+      <thead>
+      <tr>
+        <th>航次号</th><th>船名</th><th>状态</th><th>出数表版</th>
+        <th class="num">卸前吃水(m)</th><th class="num">卸后吃水(m)</th>
+        <th class="num">卸货量(t)</th><th>登记时间</th><th></th>
+      </tr>
+      </thead>
+      <tbody>
+      {% for v in voyages %}
+        <tr>
+          <td><a href="{{ url_for('main.voyage_detail', voyage_id=v.id) }}"><b>{{ v.voyage_code }}</b></a></td>
+          <td>{{ v.ship_name }}</td>
+          <td>
+            {% if v.status == 'handed_over' %}<span class="badge handed_over">已交接</span>
+            {% elif v.calc_ok %}<span class="badge open">未交接</span>
+            {% else %}<span class="badge rolled_back">拒算</span>{% endif %}
+          </td>
+          <td class="small">{{ v.table_version_no or '—' }}</td>
+          <td class="num">{{ v.pre_draft | f3 if v.pre_draft is not none else '—' }}</td>
+          <td class="num">{{ v.post_draft | f3 if v.post_draft is not none else '—' }}</td>
+          <td class="num">
+            {% if v.discharge is not none %}<span class="discharge">{{ v.discharge | f2 }}</span>
+            {% else %}<span style="color:var(--err)">拒算</span>{% endif %}
+          </td>
+          <td class="small">{{ v.created_at }}</td>
+          <td><a class="btn btn-outline btn-sm" href="{{ url_for('main.voyage_detail', voyage_id=v.id) }}">
+            {{ '回查交接' if v.status == 'handed_over' else '录入/查数' }}</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="9" class="muted" style="text-align:center;padding:34px">
+          暂无航次。<a href="{{ url_for('main.voyage_new') }}">登记第一趟航次</a>
+        </td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="notice">
+  说明：列表中的卸货量取该航次<b>当前出数表版</b>的计算结果。换表生效后，所有<b>未交接</b>航次会按新表一起重算；
+  <b>已交接</b>航次的数字与表版号锁定在交接记录中，不受换表影响。
+</div>
+{% endblock %}

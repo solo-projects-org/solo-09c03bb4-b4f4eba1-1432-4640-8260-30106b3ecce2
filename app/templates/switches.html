@@ -1,0 +1,154 @@
+{% extends "base.html" %}
+{% block title %}换表流程 · 码头水尺复核{% endblock %}
+{% block content %}
+
+<div class="section-head">
+  <h2>换表流程（准备 → 生效批量复核 / 失败自动退回）</h2>
+  <a class="btn btn-outline btn-sm" href="{{ url_for('main.tables') }}">上传新表 CSV →</a>
+</div>
+
+{% if pending %}
+<div class="card" style="border-color:#e6c886; background:linear-gradient(120deg,#fffdf6,#fff)">
+  <h2>
+    <span class="badge pending">待生效</span>
+    换表事件 #{{ pending.id }}
+    <span class="hint">准备时间 {{ pending.created_at }}</span>
+  </h2>
+  <div class="grid grid-2">
+    <div class="notice">
+      <b>原表（当前生效，业务继续使用）</b><br>
+      版号 <b>{{ pending.old_table.version_no if pending.old_table else '—' }}</b>
+      ｜表界 {{ pending.old_table.draft_min | f2 }}–{{ pending.old_table.draft_max | f2 }} m
+      ｜标定密度 {{ pending.old_table.density_cal | f4 }}
+      ｜{{ pending.old_table.row_count }} 点
+    </div>
+    <div class="notice warn">
+      <b>新表（待生效，暂不参与出数）</b><br>
+      版号 <b>{{ pending.new_table.version_no }}</b>
+      ｜表界 {{ pending.new_table.draft_min | f2 }}–{{ pending.new_table.draft_max | f2 }} m
+      ｜标定密度 {{ pending.new_table.density_cal | f4 }}
+      ｜{{ pending.new_table.row_count }} 点
+      ｜来源 {{ pending.new_table.source_filename or '—' }}
+    </div>
+  </div>
+
+  <h3>生效时系统将自动执行</h3>
+  <ol style="margin:6px 0 14px; padding-left:22px; line-height:1.9">
+    <li>取出全部 <b>未交接航次</b>（当前实时 {{ pending.live_open_count }} 个），逐趟用新表对卸前/卸后吃水插值、密度换算并试算；</li>
+    <li><b>全部可换算</b>：新表生效，所有未交接航次一起按新表重算并更新表版引用；已交接航次不动，仍回查其交接时表版与快照；</li>
+    <li><b>只要有一趟无法换算</b>（吃水超出新表界或录入无效）：本次换表立即退回，新表作废，<b>继续使用原表</b>，所有航次数据保持不变，并在下方事件记录中写明阻断航次与原因。</li>
+  </ol>
+
+  <div class="actions">
+    <form method="post" action="{{ url_for('main.switch_effect', event_id=pending.id) }}"
+          onsubmit="return confirm('确认让新表 {{ pending.new_table.version_no }} 生效？\n系统将对所有未交接航次按新表批量复核；若有航次无法换算，将自动退回原表。');">
+      <button class="btn btn-success" type="submit">✔ 校验并生效（批量复核未交接航次）</button>
+    </form>
+    <form method="post" action="{{ url_for('main.switch_cancel', event_id=pending.id) }}"
+          onsubmit="return confirm('确认撤回本次换表准备？新表将作废，继续使用原生效表。');">
+      <button class="btn btn-danger" type="submit">退回 / 撤回本次换表</button>
+    </form>
+    <a class="btn btn-ghost" href="{{ url_for('main.voyages', status='open') }}">查看未交接航次</a>
+  </div>
+</div>
+{% else %}
+<div class="card">
+  <h2>当前没有待生效的换表准备</h2>
+  <p class="muted">
+    上传一份新的船方吃水-排水量 CSV 即自动进入“准备换表”状态；准备期间航次登记、查数与交接均按当前生效表正常办理。
+  </p>
+  <div class="actions">
+    <a class="btn btn-primary" href="{{ url_for('main.tables') }}">去上传新水尺表</a>
+    {% if active_table %}<a class="btn btn-outline" href="{{ url_for('main.table_detail', table_id=active_table.id) }}">查看当前生效表 {{ active_table.version_no }}</a>{% endif %}
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <h2>换表事件历史 <span class="hint">每次准备、生效、退回均留痕</span></h2>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+      <tr>
+        <th>#</th><th>新表版号</th><th>原表版号</th><th>状态</th>
+        <th class="num">未交接/影响</th><th>准备时间</th><th>生效/关闭时间</th><th>结果与明细</th>
+      </tr>
+      </thead>
+      <tbody>
+      {% for e in events %}
+        <tr>
+          <td>{{ e.id }}</td>
+          <td><a href="{{ url_for('main.table_detail', table_id=e.new_table_id) }}">{{ e.new_version_no or ('#' ~ e.new_table_id) }}</a></td>
+          <td>{{ e.old_version_no or '—' }}</td>
+          <td><span class="badge {{ e.status }}">
+            {{ {'prepared':'待生效','effective':'已生效','rolled_back':'已退回','cancelled':'已撤回'}.get(e.status, e.status) }}
+          </span></td>
+          <td class="num">{{ e.open_voyage_count }} / {{ e.affected_count }}</td>
+          <td class="small">{{ e.created_at }}</td>
+          <td class="small">{{ e.effected_at or e.closed_at or '—' }}</td>
+          <td style="white-space:normal; min-width:280px">
+            {% if e.status == 'rolled_back' and e.fail_voyage_code %}
+              <div style="color:var(--err)"><b>阻断航次：{{ e.fail_voyage_code }}</b></div>
+              <div class="small">{{ e.fail_message }}</div>
+            {% else %}
+              <div class="small muted">{{ e.reason or '' }}</div>
+            {% endif %}
+            {% if e.detail and e.detail.changes %}
+              <details class="detail-toggle">
+                <summary>按新表出数明细（{{ e.detail.changes | length }} 趟）</summary>
+                <div class="table-wrap" style="margin-top:6px">
+                  <table class="data">
+                    <thead><tr><th>航次</th><th>船名</th><th class="num">原卸货量(t)</th><th class="num">新卸货量(t)</th></tr></thead>
+                    <tbody>
+                    {% for c in e.detail.changes %}
+                      <tr>
+                        <td>{{ c.voyage_code }}</td><td>{{ c.ship_name }}</td>
+                        <td class="num">{{ c.old_discharge | f2 if c.old_discharge is not none else '—' }}</td>
+                        <td class="num discharge">{{ c.new_discharge | f2 }}</td>
+                      </tr>
+                    {% endfor %}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            {% endif %}
+            {% if e.detail and e.detail.checks and e.status == 'rolled_back' %}
+              <details class="detail-toggle">
+                <summary>逐趟校验结果（{{ e.detail.checks | length }} 趟）</summary>
+                <div class="table-wrap" style="margin-top:6px">
+                  <table class="data">
+                    <thead><tr><th>航次</th><th>结果</th><th>原因 / 卸货量</th></tr></thead>
+                    <tbody>
+                    {% for c in e.detail.checks %}
+                      <tr>
+                        <td>{{ c.voyage_code }}</td>
+                        <td>{% if c.ok %}<span class="badge active">可换算</span>{% else %}<span class="badge rolled_back">无法换算</span>{% endif %}</td>
+                        <td class="small">{% if c.ok %}{{ c.discharge | f2 }} t{% else %}<span style="color:var(--err)">{{ c.error }}</span>{% endif %}</td>
+                      </tr>
+                    {% endfor %}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            {% endif %}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="8" class="muted" style="text-align:center;padding:28px">暂无换表事件</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <h2>口径说明</h2>
+  <ul style="line-height:2; margin:0; padding-left:22px">
+    <li>插值：对录入的<b>已校正吃水</b>，在所选表相邻两个吃水点之间做线性插值，得到标定密度 1.025 下的排水量。</li>
+    <li>密度换算：<code>D_换算 = D_插值 × 实测水密度 / 标定水密度</code>。</li>
+    <li>货物净重：每舷分别扣除该舷录入的<b>非货物总重</b>；<code>卸货量 = 卸前货物净重 − 卸后货物净重</code>。</li>
+    <li>吃水小于表内最小吃水或大于最大吃水，一律<b>拒算</b>，不做外推。</li>
+    <li>交接是时点动作：交接记录永久保存所用表版号、卸前/卸后两次排水量（插值值与换算值）及卸货量；之后换表不影响已交接记录。</li>
+  </ul>
+</div>
+{% endblock %}

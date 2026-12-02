@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# SQLite 运行底数（保留目录，不提交数据库文件）
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+
+# 系统/编辑器
+.DS_Store
+*.log

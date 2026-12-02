@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}交接 #{{ h.id }} {{ h.voyage_code }} · 回查{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('main.handovers') }}">← 返回交接记录</a></p>
+
+<div class="card">
+  <h2>
+    交接快照 #{{ h.id }}
+    <span class="badge handed_over">已交接 · 已锁定</span>
+  </h2>
+  <dl class="kv" style="grid-template-columns: max-content 1fr max-content 1fr">
+    <dt>航次号</dt>
+    <dd><a href="{{ url_for('main.voyage_detail', voyage_id=h.voyage_id) }}">{{ h.voyage_code }}</a></dd>
+    <dt>船名</dt><dd>{{ h.ship_name }}</dd>
+    <dt>交接时间</dt><dd>{{ h.handed_at }}</dd>
+    <dt>交接经办人</dt><dd>{{ h.operator or '—' }}</dd>
+    <dt>所用表版号</dt>
+    <dd><a href="{{ url_for('main.table_detail', table_id=h.table_id) }}"><b>{{ h.version_no }}</b></a>
+      <span class="small muted">（表 ID #{{ h.table_id }}，交接当时生效）</span></dd>
+    <dt>备注</dt><dd>{{ h.note or '—' }}</dd>
+  </dl>
+
+  <div class="result-hero" style="margin-top:16px">
+    <span>核定卸货量</span>
+    <span class="big">{{ h.discharge | f2 }}</span><span class="unit">吨</span>
+  </div>
+
+  <div class="formula">
+    卸货量 =（卸前换算排水量 − 卸前非货物总重）−（卸后换算排水量 − 卸后非货物总重）
+  </div>
+
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+      <tr>
+        <th>项目</th>
+        <th class="num">卸前（卸前）</th>
+        <th class="num">卸后（卸后）</th>
+      </tr>
+      </thead>
+      <tbody>
+      <tr><td>已校正吃水 (m)</td><td class="num">{{ h.pre_draft | f3 }}</td><td class="num">{{ h.post_draft | f3 }}</td></tr>
+      <tr><td>实测水密度 (t/m³)</td><td class="num">{{ h.pre_density | f4 }}</td><td class="num">{{ h.post_density | f4 }}</td></tr>
+      <tr><td>表内线性插值排水量 D₀ (t)</td><td class="num">{{ h.pre_disp_table | f2 }}</td><td class="num">{{ h.post_disp_table | f2 }}</td></tr>
+      <tr><td><b>密度换算后排水量 D (t)</b></td><td class="num strong">{{ h.pre_disp_corrected | f2 }}</td><td class="num strong">{{ h.post_disp_corrected | f2 }}</td></tr>
+      <tr><td>非货物总重 W (t)</td><td class="num">{{ h.pre_non_cargo | f2 }}</td><td class="num">{{ h.post_non_cargo | f2 }}</td></tr>
+      <tr><td>货物净重 = D − W (t)</td><td class="num">{{ h.pre_cargo | f2 }}</td><td class="num">{{ h.post_cargo | f2 }}</td></tr>
+      <tr style="background:#f4faf6">
+        <td><b>卸货量 = 卸前净重 − 卸后净重 (t)</b></td>
+        <td class="num discharge" colspan="2" style="font-size:17px">{{ h.discharge | f2 }}</td>
+      </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if h.detail_json %}
+<div class="card">
+  <h2>计算留痕（JSON 快照）</h2>
+  <details class="detail-toggle" open>
+    <summary>展开 / 收起完整公式与中间量</summary>
+    <pre class="snapshot">{{ h.detail_json }}</pre>
+  </details>
+</div>
+{% endif %}
+
+<div class="actions">
+  <a class="btn btn-outline" href="{{ url_for('main.table_detail', table_id=h.table_id) }}">回查所用表版 {{ h.version_no }} 的表内数据</a>
+  <a class="btn btn-ghost" href="{{ url_for('main.handovers') }}">返回交接记录</a>
+</div>
+{% endblock %}

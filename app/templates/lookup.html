@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}单舷查数 · 码头水尺复核{% endblock %}
+{% block content %}
+
+<div class="section-head">
+  <h2>水尺单舷查数（不登记航次，用于现场快速复核）</h2>
+</div>
+
+<div class="grid grid-2">
+  <div class="card">
+    <h2>输入</h2>
+    {% if error %}
+      <div class="alert error"><span class="ico">✕</span><span>{{ error }}</span></div>
+    {% endif %}
+    {% if not tables %}
+      <div class="alert warning"><span class="ico">!</span><span>系统中还没有水尺表，请先 <a href="{{ url_for('main.tables') }}">上传首版 CSV</a>。</span></div>
+    {% endif %}
+    <form method="post" action="{{ url_for('main.lookup_post') }}">
+      <div class="field">
+        <label for="table_id">选用表版</label>
+        <select id="table_id" name="table_id">
+          {% for t in tables %}
+            <option value="{{ t.id }}" {{ 'selected' if selected_table == t.id or (selected_table is none and t.status == 'active') else '' }}>
+              {{ t.version_no }}（{{ {'active':'生效中','pending':'待生效','superseded':'已替代','rolled_back':'已退回','discarded':'已作废'}.get(t.status, t.status) }}，
+              界 {{ t.draft_min | f2 }}–{{ t.draft_max | f2 }} m，ρ₀={{ t.density_cal | f4 }}）
+            </option>
+          {% endfor %}
+        </select>
+        <div class="help">默认使用当前生效表；待生效/历史表也可用于查数比对。</div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="draft">已校正吃水（米）<span class="req">*</span></label>
+          <input id="draft" name="draft" type="number" step="0.001" min="0" required
+                 value="{{ form.get('draft', '') if form else '' }}" placeholder="如 9.500">
+        </div>
+        <div class="field">
+          <label for="density_meas">实测水密度（t/m³）</label>
+          <input id="density_meas" name="density_meas" type="number" step="0.0001" min="0"
+                 value="{{ form.get('density_meas', '1.025') if form else '1.025' }}">
+        </div>
+        <div class="field">
+          <label for="non_cargo">非货物总重（吨，可留 0）</label>
+          <input id="non_cargo" name="non_cargo" type="number" step="0.01" min="0"
+                 value="{{ form.get('non_cargo', '0') if form else '0' }}">
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn btn-primary" type="submit">查表并换算</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>查算结果</h2>
+    {% if result and result.ok %}
+      <div class="result-hero" style="margin-top:0">
+        <span>换算排水量 D</span>
+        <span class="big">{{ result.disp_corrected | f2 }}</span><span class="unit">吨</span>
+      </div>
+      <dl class="kv">
+        <dt>所用表版</dt><dd><a href="{{ url_for('main.table_detail', table_id=result.table.id) }}">{{ result.table.version_no }}</a></dd>
+        <dt>录入吃水</dt><dd>{{ result.draft | f3 }} m</dd>
+        <dt>表界校验</dt><dd>在 [{{ result.table.draft_min | f2 }}, {{ result.table.draft_max | f2 }}] m 内 ✓</dd>
+        <dt>表内插值排水量 D₀</dt><dd>{{ result.disp_table | f2 }} 吨</dd>
+        <dt>标定密度 ρ₀</dt><dd>{{ result.table.density_cal | f4 }} t/m³</dd>
+        <dt>实测密度 ρm</dt><dd>{{ result.density_meas | f4 }} t/m³</dd>
+        <dt>密度比 ρm/ρ₀</dt><dd>{{ result.ratio | f6 }}</dd>
+        <dt>密度换算排水量</dt><dd><b>{{ result.disp_corrected | f2 }}</b> 吨</dd>
+        <dt>非货物总重 W</dt><dd>{{ result.non_cargo | f2 }} 吨</dd>
+        <dt>货物净重 D − W</dt><dd class="discharge" style="font-size:16px">{{ result.cargo_weight | f2 }} 吨</dd>
+      </dl>
+      <div class="formula">
+        D = {{ result.disp_table | f2 }} × ({{ result.density_meas | f4 }} / {{ result.table.density_cal | f4 }})
+        = {{ result.disp_corrected | f2 }} t；货物净重 = {{ result.disp_corrected | f2 }} − {{ result.non_cargo | f2 }}
+        = {{ result.cargo_weight | f2 }} t
+      </div>
+    {% elif result and not result.ok %}
+      <div class="alert error"><span class="ico">✕</span><span>{{ result.error }}</span></div>
+      <p class="muted small">吃水超出表界时系统拒算且不外推；请改用覆盖该吃水的表版或核实读数。</p>
+    {% else %}
+      <p class="muted" style="padding:24px 0; text-align:center">填写左侧数据后，这里会显示插值、密度换算与扣非货后的货物净重。</p>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2>计算口径</h2>
+  <ul style="line-height:1.9; margin:0; padding-left:22px">
+    <li>线性插值：<code>D₀(d) = D₁ + (d − d₁) × (D₂ − D₁) / (d₂ − d₁)</code>，其中 (d₁,D₁)、(d₂,D₂) 为表内相邻点。</li>
+    <li>密度换算：<code>D = D₀ × ρ实测 / 1.025</code>（标定密度以表版登记值为准，默认 1.025）。</li>
+    <li>若填写了非货物总重，则同时给出货物净重；整航次卸货量需在“航次”中分别录入卸前、卸后两舷后自动相减。</li>
+  </ul>
+</div>
+{% endblock %}

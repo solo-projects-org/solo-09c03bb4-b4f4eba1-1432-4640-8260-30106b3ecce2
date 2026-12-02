@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}交接记录 · 码头水尺复核{% endblock %}
+{% block content %}
+
+<div class="section-head">
+  <h2>交接记录（按当时生效表办理，永久可回查）</h2>
+</div>
+
+<div class="card">
+  <form method="get" action="{{ url_for('main.handovers') }}" class="actions" style="margin-bottom:14px">
+    <label for="table_id" style="margin:0">按表版筛选：</label>
+    <select id="table_id" name="table_id" style="width:auto; min-width:220px" onchange="this.form.submit()">
+      <option value="">全部表版</option>
+      {% for t in tables %}
+        <option value="{{ t.id }}" {{ 'selected' if selected_table == t.id else '' }}>
+          {{ t.version_no }}（{{ t.status }}）
+        </option>
+      {% endfor %}
+    </select>
+    <a class="btn btn-ghost btn-sm" href="{{ url_for('main.handovers') }}">清除筛选</a>
+    <span class="small muted">共 {{ handovers | length }} 条</span>
+  </form>
+
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+      <tr>
+        <th>交接ID</th><th>交接时间</th><th>航次号</th><th>船名</th>
+        <th>所用表版号</th><th class="num">卸前换算排水量(t)</th>
+        <th class="num">卸后换算排水量(t)</th><th class="num">卸货量(t)</th>
+        <th>经办人</th><th></th>
+      </tr>
+      </thead>
+      <tbody>
+      {% for h in handovers %}
+        <tr>
+          <td>#{{ h.id }}</td>
+          <td class="small">{{ h.handed_at }}</td>
+          <td><a href="{{ url_for('main.voyage_detail', voyage_id=h.voyage_id) }}"><b>{{ h.voyage_code }}</b></a></td>
+          <td>{{ h.ship_name }}</td>
+          <td><a href="{{ url_for('main.table_detail', table_id=h.table_id) }}"><span class="badge active">{{ h.version_no }}</span></a></td>
+          <td class="num">{{ h.pre_disp_corrected | f2 }}</td>
+          <td class="num">{{ h.post_disp_corrected | f2 }}</td>
+          <td class="num discharge">{{ h.discharge | f2 }}</td>
+          <td>{{ h.operator or '—' }}</td>
+          <td><a class="btn btn-outline btn-sm" href="{{ url_for('main.handover_detail', handover_id=h.id) }}">回查</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="10" class="muted" style="text-align:center;padding:30px">暂无交接记录</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="notice">
+  每条交接记录都冗余保存了<b>表版号</b>、卸前/卸后的吃水、实测密度、表插排水量、密度换算后排水量、
+  非货物总重、货物净重与最终卸货量；即使之后换表，这里的数字也不会改变。
+</div>
+{% endblock %}
