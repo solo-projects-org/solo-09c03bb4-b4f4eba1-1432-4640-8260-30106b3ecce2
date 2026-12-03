@@ -1,7 +1,7 @@
 # 交付说明：码头水尺复核 Flask 网页
 
-- 交付日期：2026-12-02
-- 工作目录：`/workspace`（git 仓库，初始提交为空的平台标记提交 `c34ce2f`，全部交付物为工作区新文件，未代为提交）
+- 交付日期：2026-12-03（并发一致性修复）
+- 工作目录：`/workspace`（git 仓库，全部交付物为工作区文件，未代为提交）
 - 技术栈：Python 3.11（开发自测）/ Python 3.12（Docker 镜像）、Flask 3.1.3、Gunicorn 27.0.1、SQLite（标准库 `sqlite3`）、原生 Jinja 模板 + 少量 CSS（无前端 CDN 依赖，离线可用）、Docker Compose
 
 ---
@@ -22,7 +22,8 @@
 | 10 | 换表生效时所有未交接航次一起按新表出数 | `effect_switch` 先对全部 `open` 航次用新表纯试算，通过后在同一事务内逐趟重算落库、更新 `voyages.table_id`，新表 active、旧表 superseded，事件记录每趟新旧卸货量 | `core.effect_switch` |
 | 11 | 有一趟无法换算就退回换表，继续用原表 | 试算发现任一失败即：事件置 `rolled_back` 并记录阻断航次/原因/逐趟校验，新表置 `rolled_back`，**不改动任何航次数据**，active 仍是原表；页面红色提示阻断航次与越界信息 | 同上；`switches.html` 历史明细 |
 | 12 | Docker Compose 启动网页，附能试跑换表和交接的样例 | `Dockerfile`（python:3.12-slim + gunicorn）、`docker-compose.yml`（端口 8000、健康检查、数据/样例挂载）、3 份样例 CSV、`scripts/seed_demo.py`、`scripts/selftest_http.py`、`scripts/demo.sh` | 仓库根目录 |
-| 13 | 交付前核对改动并自测，写明实现、实测结果、未完成项 | 见本文件；15 个 unittest + 37 项 HTTP E2E 全部通过，关键输出摘录于第四节 | `tests/`、`scripts/selftest_http.py`、`DELIVERY.md` |
+| 13 | 交付前核对改动并自测，写明实现、实测结果、未完成项 | 见本文件；25 个 unittest + 37 项 HTTP E2E + 114 项并发提交演示全部通过，关键输出摘录于第四节 | `tests/`、`scripts/selftest_http.py`、`scripts/concurrency_demo.py`、`DELIVERY.md` |
+| 14 | 修复换表与航次操作同时提交时的出数问题：以当时已保存的航次状态和读数为准；任一趟拒算退回整次换表并保留已保存操作；成功后所有未交接航次一起切新表；交接先办成保留交接时表版/读数/出数；换表先办成后续操作按新表；冲突可等候或提示重试，网页如实反馈 | 新增 `core.exclusive_work`：换表准备/生效/撤回、登记、修正、交接共用同一把可重入写锁与同一个 `BEGIN IMMEDIATE` 写事务；试算、重算、切表一次提交，失败整事务回滚；GET 页面使用同一只读快照；并发拿不到锁时返回 409/flash“未办理，请稍后重试”；新增 6 个确定性并发用例 + 4 个网页冲突用例 + 并发 HTTP 演示脚本 | `app/core.py`、`app/routes.py`、`app/db.py`、`tests/test_concurrency.py`、`tests/test_web.py`、`scripts/concurrency_demo.py` |
 
 ## 二、交付物结构
 
@@ -48,12 +49,14 @@
 │   ├── table_v2_revised.csv    # V2 修订表（同表界，数值上调）→ 成功换表
 │   └── table_v3_narrow_bad.csv# V3 窄表 4.00–11.00 m / 8 点 → 触发退回
 ├── scripts/
-│   ├── demo.sh                # 一键：compose up --build → 等健康 → seed --reset → selftest_http
+│   ├── demo.sh                # 一键：compose up --build → 等健康 → seed --reset → selftest_http → concurrency_demo
 │   ├── seed_demo.py           # 灌入完整样例链路（带断言，失败非零退出）
-│   └── selftest_http.py       # 标准库黑盒 E2E（multipart 上传、cookie、37 项断言）
+│   ├── selftest_http.py       # 标准库黑盒 E2E（multipart 上传、cookie、37 项断言）
+│   └── concurrency_demo.py    # 并发提交演示：换表 + 登记/修正/交接（114 项断言）
 ├── tests/
 │   ├── test_core.py           # 8 个服务层用例
-│   └── test_web.py            # 7 个 Flask test_client 路由用例
+│   ├── test_web.py            # 11 个 Flask test_client 路由/并发冲突用例
+│   └── test_concurrency.py    # 6 个真实线程并发时序用例
 └── data/
     └── metrology.db           # 已用 seed 灌入“干净演示态”（V2 生效、V3 退回、001 已交接）；*.db 已 gitignore
 ```
@@ -67,6 +70,19 @@
 - 每个航次两舷结果含 `ok/error` 与全部中间量；批量换表用“纯试算 → 单事务落库”两段式，保证失败时零改动。
 - 换表并发/重复准备由服务层检查 + SQLite 部分唯一索引
   `CREATE UNIQUE INDEX ... ON switch_events(status) WHERE status='prepared'` 双重约束。
+
+**并发一致性（2026-12-03 修复）**
+
+- 所有写操作（换表准备/生效/撤回、航次登记、修正、交接）统一经 `core.exclusive_work`：
+  进程内 `RLock`（默认最多等 5 秒）+ 数据库 `BEGIN IMMEDIATE` 写事务；业务函数不再自行 `commit/rollback`，
+  由上下文统一提交或回滚。换表生效的“读取未交接航次 → 逐趟试算 → 批量重算 → 切换表版 → 写事件”
+  因此发生在同一事务快照内，决定成败的依据就是**当时已保存的航次状态和读数**。
+- 顺序语义：换表先提交 → 后续登记/修正/交接按新表；登记/修正先提交 → 被纳入换表校验并在成功时一起切新表；
+  交接先提交 → 快照锁定交接时表版，换表不再改动；任一未交接航次新表拒算 → 整次退回、原表继续、已保存操作保留。
+- GET 页面用同一只读快照（`BEGIN` 延迟读事务），避免页面多次查询之间夹入换表提交而显示半新半旧。
+- 真冲突时下载请求等待；逾时则抛 `ConcurrentOperationError`，路由如实 flash“未办理/请稍后重新提交”，
+  登记页返回 409；重复办理已生效换表返回“不能执行生效（可能已被其他计量员办理）”。
+- 页面同时显示“当前出数表版”与两舷读数实际表版（`/api/state` 增加 `pre_table_id/post_table_id`），便于核对快照一致。
 
 **可追溯**
 
@@ -90,21 +106,33 @@
   因此未能在本机实际 `docker compose build/up`（见第六节未完成项第 1 条）；
   改用与镜像 CMD 完全相同的 gunicorn 命令（`gunicorn -b 127.0.0.1:8000 -w 1 --threads 8 app.wsgi:app`）直跑验证。
 
-### 4.2 自动化单元/路由测试：15/15 通过
+### 4.2 自动化单元/路由/并发测试：25/25 通过
 
 命令：`python3 -m unittest discover -s tests`
 
 ```
-...............
+.........................
 ----------------------------------------------------------------------
-Ran 15 tests in 2.046s
+Ran 25 tests in 11.947s
 OK
 ```
 
 覆盖：样例 CSV 解析（21/21/8 行、表界）、英文表头与 GBK 编码、坏表头/坏行/单行拒绝、
 插值中点（10.25→24450）与端点/越界、密度比换算、完整“首表→交接→准备 V2→生效重算→
 窄表退回→人工撤回→重复版号拒绝”、越界航次阻断交接与换表、待生效期间交接仍用原表（X-HAND=12,700.00 t）、
-全部页面 200、multipart 上传首表生效、交接快照与已交接只读、HTTP 层换表成功/退回、查数 400。
+全部页面 200、multipart 上传首表生效、交接快照与已交接只读、HTTP 层换表成功/退回、查数 400；
+以及本次修复的并发时序（`tests/test_concurrency.py`，真实线程 + 独立连接 + 关键点挂起事务）：
+
+- 换表先提交：并发登记等换表事务提交后才落库，且按新表出数；换表只覆盖提交时已保存的未交接航次；
+- 登记先提交：换表把这条已保存航次纳入批量校验（affected=2），一起切到新表（12,240→12,420）；
+- 换表退回：并发登记先提交的 E-OOR（11.2 m）用窄表拒算 → 整次退回，生效表仍 V1，航次保留 V1 出数 16,464.00；
+- 交接先提交：快照锁 V1 12700.00，换表 affected=0，航次两舷读数 table_id 仍是 V1；
+- 换表先提交：随后交接快照即 V2 12890.00，两舷读数 table_id 为 V2；
+- 写锁被占：登记明确抛“请稍候重试”，库中无该航次；释放后同一请求成功（12,240.00）。
+
+网页层 4 个冲突用例：锁被占时登记/修正/交接/换表生效分别显示“航次未登记 / 修正未保存 /
+交接未办理 / 换表未办理 + 请稍后重新提交”，且航次、读数、交接、待生效事件均零改动；重复点击生效
+如实提示“不能执行生效”。
 
 ### 4.3 样例播种：断言全部通过（`scripts/seed_demo.py --reset`，退出码 0）
 
@@ -143,14 +171,32 @@ multipart 上传宽表 → 待生效 → 生效成功（新表切换、未交接
 上传窄表生效被拒并自动退回（提示含“换表已退回”与 `DEMO-2026-003`，active 仍为宽表、
 无 pending、窄表 `rolled_back`、事件记录阻断航次）；单舷查数 9 m→20,000.00、越界 99 m→400 拒算。
 
-### 4.5 页面与日志抽查
+### 4.5 并发提交演示：114/114 通过（对真实 gunicorn 服务）
+
+命令：`METRO_BASE_URL=http://127.0.0.1:8014 python3 scripts/concurrency_demo.py`
+（3 轮×3 场景；场景 A/C 用 0.35 s 错峰轮流让两方先发，场景 B 用 barrier 同时发出）
+
+```
+== 结果：114 通过，0 失败
+并发提交演示全部通过 ✅
+```
+
+每轮实际观察到的顺序与断言：
+
+| 场景 | 观察到的顺序 | 关键断言 |
+|---|---|---|
+| A 换表 + 登记（错峰轮流） | 换表先提交 / 登记先提交两种都出现 | 登记先提交时被纳入重算明细；换表先提交时登记按新表出 14,850.00；重算明细条数 = affected_count；所有未交接航次表版 = 生效表；无残留待生效 |
+| B 窄表退回 + 修正（同时） | 两请求均 200 | 事件 rolled_back、阻断原因含“超出水尺表界”；生效表不变；修正后读数 11.5 已保存、按原表重出数；另一未修正航次也保留原表 |
+| C 交接 + 换表（错峰轮流） | 交接先提交 / 换表先提交两种都出现 | 交接先：快照锁定原表且不在重算明细；换表先：快照即新表；两种情况航次当前表版、两舷读数 table_id、快照表版、卸货量均一致 |
+
+### 4.6 页面与日志抽查
 
 对 `/`、`/tables`、`/switches`、`/voyages`、`/handovers`、`/lookup`、
 `/voyages/1..4`、`/handovers/1`、`/tables/2` 逐一请求：**全部 HTTP 200，页面无 Traceback/500 标记**；
 gunicorn 日志无异常。另用不设 `METRO_DB` 的方式启动（验证默认路径 `<项目根>/data/metrology.db`），
 `/api/state` 正确读到播种库（active=V2-2026-REV，4 航次）。
 
-### 4.6 SQLite 底数直接核查（`data/metrology.db`，即 Compose 挂载库）
+### 4.7 SQLite 底数直接核查（`data/metrology.db`，即 Compose 挂载库）
 
 ```
 integrity_check: ok
@@ -174,16 +220,17 @@ switch_events: #1 effective(影响1)  #2 rolled_back(fail=DEMO-2026-003, 开放2
 
 ```bash
 # 方式 A：Docker Compose（交付主路径）
-./scripts/demo.sh                 # 构建+启动+播种+37 项 HTTP 自测；完成后访问 http://localhost:8000
+./scripts/demo.sh                 # 构建+启动+播种+37 项 HTTP 自测+114 项并发演示；完成后访问 http://localhost:8000
 ./scripts/demo.sh --down         # 停止
 
 # 方式 B：本地 Python（本交付环境即按此验证）
 python3 -m pip install -r requirements.txt
-python3 -m unittest discover -s tests          # 15/15 OK
+python3 -m unittest discover -s tests          # 25/25 OK
 python3 scripts/seed_demo.py --reset           # 样例链路（断言全过）
 METRO_DB=$PWD/data/metrology.db \
   python3 -m gunicorn -b 0.0.0.0:8000 -w 1 --threads 8 app.wsgi:app &
 python3 scripts/selftest_http.py               # 37/37 PASS
+python3 scripts/concurrency_demo.py            # 114/114 PASS
 ```
 
 ## 六、未完成项 / 已知限制（如实说明）
@@ -191,24 +238,29 @@ python3 scripts/selftest_http.py               # 37/37 PASS
 1. **未在本环境实际构建/启动 Docker 镜像**：该环境无 docker CLI/守护进程（也无 sudo 安装），
    故 `docker compose up --build` 与 `demo.sh` 的容器段未在这里跑过；
    已完成的替代验证：compose YAML 结构校验、Dockerfile/entrypoint 语法与路径核对、
-   用同一 gunicorn 入口在 Python 3.11 直跑并通过全部 HTTP 自测（镜像基础为 python:3.12-slim，
+   用同一 gunicorn 入口在 Python 3.11 直跑并通过全部 HTTP 自测与并发演示（镜像基础为 python:3.12-slim，
    依赖均为纯 Python/有 wheel 的常用包）。请在装有 Docker 的交付环境首跑 `./scripts/demo.sh` 做最终确认。
-2. **无登录鉴权与多用户权限**：按“码头内网班组工具”定位未做账号体系/CSRF 令牌；
+2. **并发互斥的进程边界**：进程内 `RLock` 只覆盖单 worker；镜像/Compose 默认 `-w 1 --threads 8` 满足。
+   若改为多 worker 或多容器，需依赖 SQLite `BEGIN IMMEDIATE` + busy_timeout 的跨进程串行化
+   （已实现，但高并发下会出现“请稍后重试”提示）；更大规模建议换 PostgreSQL 并提供行级锁/乐观版本。
+   当前锁为“整库单写锁”，同一时刻只允许一个换表/登记/修正/交接事务，符合少量计量员的内网场景。
+3. **未做登录鉴权与多用户权限**：按“码头内网班组工具”定位未做账号体系/CSRF 令牌；
    Flask `SECRET_KEY` 支持环境变量覆盖（仅影响 session flash）。若要上生产，请加反向代理鉴权或扩展登录。
-3. **未做浏览器视觉/截图回归**：UI 为服务端渲染 + 原生 CSS，已通过全部页面 HTTP 200 与关键文案/数值断言，
+4. **未做浏览器视觉/截图回归**：UI 为服务端渲染 + 原生 CSS，已通过全部页面 HTTP 200 与关键文案/数值断言，
    但没有真实浏览器截图比对；不同浏览器下数字格式（千分位、2 位小数）表现一致（服务端格式化）。
-4. **规模与分页**：航次列表与表行一次性渲染（样例 21 点/少量航次无压力）；
+5. **规模与分页**：航次列表与表行一次性渲染（样例 21 点/少量航次无压力）；
    若船方表有数百上千行或航次累积过万，建议后续加分页/虚拟滚动与列表筛选（数据层已留索引）。
-5. **交接不可撤销**：按“可回查、防篡改”的计量要求，交接后航次只读、无冲销/删除功能；
+6. **交接不可撤销**：按“可回查、防篡改”的计量要求，交接后航次只读、无冲销/删除功能；
    制度上的更正需另走冲销或新航次流程（如需要可再加“红冲交接”模块）。
-6. **标定密度**：全局默认 1.025 且每张表版可单独登记 `density_cal`，但未做独立的“全局参数设置页”；
+7. **标定密度**：全局默认 1.025 且每张表版可单独登记 `density_cal`，但未做独立的“全局参数设置页”；
    当前需求固定 1.025，已满足。
-7. **时间戳**使用运行主机本地时间字符串（容器已设 `TZ=Asia/Shanghai`）；未做 UTC 统一。
-8. 测试中的 HTTP 自测会向所连数据库追加 `HTTP-*` 演示数据并执行一次额外换表；
+8. **时间戳**使用运行主机本地时间字符串（容器已设 `TZ=Asia/Shanghai`）；未做 UTC 统一。
+9. 测试中的 HTTP 自测与并发演示会向所连数据库追加 `HTTP-*` / `CONC-*` 数据并执行多次换表；
    `demo.sh` 每次用 `seed_demo.py --reset` 重建干净样例库，不受影响。
 
 ---
 
 结论：需求中的计算口径、越界拒算、SQLite 底数、表版追溯、交接快照、换表准备/生效批量重算/失败自动退回、
-Docker Compose 与可试跑样例均已实现并通过 15 个单元/路由测试 + 37 项 HTTP E2E + 样例全链路断言；
-唯一未在本环境执行的是 Docker 镜像的实际构建（环境缺 Docker），其余均为实测通过。
+Docker Compose 与可试跑样例均已实现并通过 25 个单元/路由/并发测试 + 37 项 HTTP E2E + 114 项并发提交演示
++ 样例全链路断言；本次并发修复保证换表与航次操作同时提交时，以已保存的航次状态和读数为准，
+冲突时如实提示、可重试。唯一未在本环境执行的是 Docker 镜像的实际构建（环境缺 Docker），其余均为实测通过。

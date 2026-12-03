@@ -24,6 +24,22 @@
   表插排水量、密度换算排水量、非货物重、货物净重、卸货量、JSON 留痕）。
   交接后航次只读；之后任何换表都不改变已交接记录，可在“交接记录”按表版筛选回查。
 
+## 并发办理（换表与航次操作同时提交）
+
+码头可能有多位计量员同时操作。系统把**换表准备/生效/撤回、航次登记、读数修正、交接**
+全部放进同一把业务写锁和同一个数据库写事务（`core.exclusive_work`，SQLite `BEGIN IMMEDIATE`）：
+
+- 换表生效时，以**该事务调入时已保存的航次状态与读数**为准：试算、批量重算、切换表版一次提交。
+  - 换表先办成 → 随后登记、修正、交接一律按新表处理；
+  - 登记/修正先办成 → 它们的已保存读数被纳入换表批量校验；换表成功时一起切到新表；
+  - 交接先办成 → 该航次已锁定，换表不再改动它，快照保留交接时的表版、读数与出数；
+  - 任一未交接航次用新表拒算 → 整次换表退回、沿用原表，已保存的航次操作原样保留。
+- 页面渲染用同一个只读快照（WAL 读事务），航次详情、快照与列表不会显示“半新半旧”的表版。
+- 真的撞上并发时，页面会如实反馈“未办理 / 请稍后重新提交”（HTTP 409 或 flash），不会假装成功；
+  等对方提交完即可重试。重复点击已生效的换表也会明确提示“不能执行生效”。
+- 演示脚本 `scripts/concurrency_demo.py` 会并发提交换表与登记/修正/交接，并用 `/api/state`
+  核对“未交接航次表版 = 生效表”、快照与航次详情表版一致等不变量。
+
 ## 快速开始（Docker Compose，推荐）
 
 ```bash
@@ -40,10 +56,10 @@ open http://localhost:8000        # Linux: xdg-open http://localhost:8000
   可用 `sqlite3 data/metrology.db` 直接回查。
 - 停止：`docker compose down`（数据保留在 `./data`）；清除演示库：删除 `./data/metrology.db*` 后重启。
 
-### 一键试跑换表与交接（样例）
+### 一键试跑换表、交接与并发提交（样例）
 
 ```bash
-./scripts/demo.sh          # 构建启动 → 等待健康 → 播种样例 → 跑 HTTP 端到端自测，容器保持运行
+./scripts/demo.sh          # 构建启动 → 等待健康 → 播种 → 37 项 HTTP 自测 → 并发演示，容器保持运行
 ./scripts/demo.sh --down   # 停止并移除容器
 ```
 
@@ -52,7 +68,12 @@ open http://localhost:8000        # Linux: xdg-open http://localhost:8000
 ```bash
 docker compose exec -T web python scripts/seed_demo.py --reset   # 灌入完整样例链路
 docker compose exec -T web python scripts/selftest_http.py     # 对网页做 37 项黑盒自测
+docker compose exec -T web python scripts/concurrency_demo.py  # 并发提交（换表 + 登记/修正/交接）
 ```
+
+并发演示会观察并报告每轮实际发生的提交顺序（换表先 / 登记先 / 交接先），并断言：
+换表与航次操作无论谁先提交，未交接航次的表版和出数都与生效表一致；换表退回时原表与已保存的
+航次操作原样保留；交接快照与航次详情表版一致。可在网页上继续手工操作验证。
 
 样例数据（`samples/`）：
 
@@ -105,9 +126,13 @@ python3 -m unittest discover -s tests -v
 - `tests/test_core.py`：CSV 解析（中英文表头、GBK、坏行）、插值/边界、密度换算、
   完整换表成功/退回/撤回、交接锁定、待生效期间交接仍用原表、越界阻断等 8 个用例；
 - `tests/test_web.py`：Flask test_client 覆盖全部页面、上传、登记、拒算、交接、
-  已交接只读、换表批量与退回、重复版号等 7 个用例（合计 15 个）。
+  已交接只读、换表批量与退回、重复版号，以及并发冲突时“未办理/可重试”与数据零改动等 11 个用例。
+- `tests/test_concurrency.py`：真实线程 + 独立连接，在关键计算点挂起事务，确定性地覆盖
+  换表先/登记先、换表退回保留修正、交接先/换表先等 6 个并发时序用例（合计 25 个）。
 - `scripts/selftest_http.py`：对运行中服务的 37 项黑盒检查（含 multipart 上传、
   cookie 会话、重定向后 flash、JSON 状态断言）。
+- `scripts/concurrency_demo.py`：对运行中服务的并发提交演示（换表 + 登记/修正/交接），
+  用 `/api/state` 断言提交顺序无关的数据一致性。
 
 ## 页面一览
 
@@ -140,6 +165,7 @@ python3 -m unittest discover -s tests -v
 - `table_rows`：表版下的 `(seq, draft, displacement)`；
 - `voyages`：航次号（唯一）、船名、状态 `open/handed_over`、当前出数表版；
 - `readings`：每航次 `pre/post` 两行原始录入与计算中间量、`calc_status`；
+- 写操作统一由 `core.exclusive_work` 串行化（可重入锁 + `BEGIN IMMEDIATE`），业务函数内部不再自行提交；
 - `handovers`：交接快照（表版号冗余 + 两舷全部数值 + `detail_json`）；
 - `switch_events`：换表事件 `prepared/effective/rolled_back/cancelled`，
   记录阻断航次/原因与逐趟校验、重算前后卸货量明细（`detail_json`）；
@@ -150,4 +176,5 @@ python3 -m unittest discover -s tests -v
 - 生产建议把 `SECRET_KEY` 环境变量设为随机值（用于 Flask 会话 flash）；
 - 当前为内网单班组工具，未做登录鉴权与 CSRF 令牌（表单均为服务端校验 + 确认对话框）；
 - Gunicorn 单 worker + 8 线程 + SQLite WAL + busy_timeout，适配码头少量计量员并发；
-  如需多 worker，请保持 SQLite 备份策略并评估写并发。
+  如需多 worker，请保持 SQLite 备份策略并评估写并发。并发安全依赖“所有写操作都走
+  `core.exclusive_work`”，新增业务写接口时请沿用同一入口（多进程下由 `BEGIN IMMEDIATE` 兜底）。

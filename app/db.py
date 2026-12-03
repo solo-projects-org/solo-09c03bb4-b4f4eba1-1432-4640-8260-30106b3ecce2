@@ -119,7 +119,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_switch_one_prepared
 
 
 def connect(db_path: str) -> sqlite3.Connection:
-    """建立一个开启外键与忙等的连接（供脚本/测试直接使用）。"""
+    """建立一个开启外键与忙等的连接（供脚本/测试直接使用）。
+
+    连接默认 `isolation_level=""`，但所有业务写操作都通过 `core.exclusive_work`
+    显式 `BEGIN IMMEDIATE` 开启事务，读操作只读不隐式开事务，避免长事务占锁。
+    """
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=30)
     conn.row_factory = sqlite3.Row

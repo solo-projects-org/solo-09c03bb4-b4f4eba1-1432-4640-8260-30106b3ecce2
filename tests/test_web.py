@@ -2,13 +2,15 @@
 import io
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app import create_app  # noqa: E402
+from app import core, create_app  # noqa: E402
 
 SAMPLES = ROOT / "samples"
 
@@ -223,6 +225,136 @@ class WebTest(unittest.TestCase):
         resp = self.upload_table("W1")
         # 重复版号：flash 错误后重定向回 /tables（follow 后页面含错误提示）
         self.assertIn("已存在", resp.get_data(as_text=True))
+
+    # ------------------------------------------------------------------
+    # 并发冲突：网页须如实反馈“未办理、可重试”，且数据零改动
+    # ------------------------------------------------------------------
+    def _hold_write_lock(self):
+        """占住业务写锁，模拟另一位计量员正在提交换表/航次操作。"""
+        entered = threading.Event()
+        release = threading.Event()
+        orig_timeout = core._WRITE_LOCK_TIMEOUT
+
+        def holder():
+            with core._WRITE_LOCK:
+                entered.set()
+                release.wait(timeout=10)
+
+        t = threading.Thread(target=holder, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=5), "未能占住写锁")
+        core._WRITE_LOCK_TIMEOUT = 0.2  # 测试里缩短等候，避免 5 秒空等
+        self.addCleanup(setattr, core, "_WRITE_LOCK_TIMEOUT", orig_timeout)
+        self.addCleanup(release.set)
+        return release, t
+
+    def test_conflict_on_register_reports_retry_and_saves_nothing(self):
+        self.upload_table("W1")
+        release, t = self._hold_write_lock()
+        try:
+            resp = self.client.post("/voyages/new", data={
+                "voyage_code": "WEB-LOCKED", "ship_name": "并发船", "operator": "甲",
+                "pre_draft": "10.25", "pre_density": "1.025", "pre_noncargo": "9350",
+                "post_draft": "5.75", "post_density": "1.025", "post_noncargo": "9350",
+            }, follow_redirects=True)
+        finally:
+            release.set()
+            t.join(timeout=5)
+        self.assertEqual(resp.status_code, 409)
+        html = resp.get_data(as_text=True)
+        self.assertIn("航次未登记", html)
+        self.assertIn("稍后重新提交", html)
+        self.assertEqual(self.api()["voyages"], [])
+
+        # 冲突解除后可正常登记，提示的“稍后重试”真的可行
+        resp = self.client.post("/voyages/new", data={
+            "voyage_code": "WEB-LOCKED", "ship_name": "并发船", "operator": "甲",
+            "pre_draft": "10.25", "pre_density": "1.025", "pre_noncargo": "9350",
+            "post_draft": "5.75", "post_density": "1.025", "post_noncargo": "9350",
+        }, follow_redirects=True)
+        self.assertIn("WEB-LOCKED", resp.get_data(as_text=True))
+        self.assertIn("12,240.00", resp.get_data(as_text=True))
+
+    def test_conflict_on_update_and_handover_keep_saved_state(self):
+        self.upload_table("W1")
+        self.client.post("/voyages/new", data={
+            "voyage_code": "WEB-GOOD", "ship_name": "并发船", "operator": "甲",
+            "pre_draft": "10.25", "pre_density": "1.025", "pre_noncargo": "9350",
+            "post_draft": "5.75", "post_density": "1.025", "post_noncargo": "9350",
+        })
+        state = self.api()
+        vid = next(v["id"] for v in state["voyages"] if v["voyage_code"] == "WEB-GOOD")
+        before = next(v for v in state["voyages"] if v["id"] == vid)
+
+        release, t = self._hold_write_lock()
+        try:
+            resp = self.client.post(f"/voyages/{vid}/update", data={
+                "pre_draft": "12.0", "pre_density": "1.025", "pre_noncargo": "9350",
+                "post_draft": "5.0", "post_density": "1.025", "post_noncargo": "9350",
+            }, follow_redirects=True)
+        finally:
+            release.set()
+            t.join(timeout=5)
+        html = resp.get_data(as_text=True)
+        self.assertIn("修正未保存", html)
+        self.assertIn("稍后重新提交", html)
+        after = next(v for v in self.api()["voyages"] if v["id"] == vid)
+        self.assertEqual(after["pre_draft"], before["pre_draft"])
+        self.assertAlmostEqual(after["discharge"], before["discharge"], places=6)
+
+        release, t = self._hold_write_lock()
+        try:
+            resp = self.client.post(f"/voyages/{vid}/handover",
+                                    data={"operator": "乙"}, follow_redirects=True)
+        finally:
+            release.set()
+            t.join(timeout=5)
+        html = resp.get_data(as_text=True)
+        self.assertIn("交接未办理", html)
+        self.assertEqual(self.api()["handovers"], [])
+        self.assertEqual(
+            next(v for v in self.api()["voyages"] if v["id"] == vid)["status"], "open"
+        )
+
+    def test_conflict_on_switch_effect_keeps_pending_event(self):
+        self.upload_table("W1")
+        self.upload_table("W2", "table_v2_revised.csv")
+        state = self.api()
+        ev = state["pending_event"]["id"]
+
+        release, t = self._hold_write_lock()
+        try:
+            resp = self.client.post(f"/switches/{ev}/effect", data={}, follow_redirects=True)
+        finally:
+            release.set()
+            t.join(timeout=5)
+        html = resp.get_data(as_text=True)
+        self.assertIn("换表未办理", html)
+        self.assertIn("稍后重新提交", html)
+        state = self.api()
+        self.assertEqual(state["active_table"]["version_no"], "W1")
+        self.assertIsNotNone(state["pending_event"])
+        self.assertEqual(
+            next(e for e in state["switch_events"] if e["id"] == ev)["status"], "prepared"
+        )
+
+    def test_switch_effect_twice_is_reported_truthfully(self):
+        self.upload_table("W1")
+        self.upload_table("W2", "table_v2_revised.csv")
+        ev = self.api()["pending_event"]["id"]
+        resp = self.client.post(f"/switches/{ev}/effect", data={}, follow_redirects=True)
+        self.assertIn("W2 已生效", resp.get_data(as_text=True))
+
+        # 另一位计量员看到旧页面再次点击“生效”：不得重复生效，页面如实报“不能执行生效”
+        resp = self.client.post(f"/switches/{ev}/effect", data={}, follow_redirects=True)
+        html = resp.get_data(as_text=True)
+        self.assertIn("换表生效中止", html)
+        self.assertIn("不能执行生效", html)
+        state = self.api()
+        self.assertEqual(state["active_table"]["version_no"], "W2")
+        self.assertEqual(
+            next(e for e in state["switch_events"] if e["id"] == ev)["status"], "effective"
+        )
 
 
 if __name__ == "__main__":

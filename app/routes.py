@@ -13,6 +13,16 @@ from .db import get_db
 bp = Blueprint("main", __name__)
 
 
+# 一个 GET 页面内的多次查询共用同一个只读快照（WAL 读事务），
+# 防止换表事务恰好提交在两次查询之间，导致页面显示“半新半旧”的表版/读数。
+@bp.before_request
+def _consistent_read_snapshot():
+    if request.method in ("GET", "HEAD"):
+        conn = get_db()
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+
+
 # ---------------------------------------------------------------------------
 # 辅助
 # ---------------------------------------------------------------------------
@@ -105,6 +115,9 @@ def table_upload():
             rows=rows,
             raw=raw,
         )
+    except core.ConcurrentOperationError as exc:
+        flash(f"水尺表未登记：{exc}。请稍后重新上传。", "error")
+        return redirect(url_for("main.tables"))
     except core.MetroError as exc:
         flash(str(exc), "error")
         return redirect(url_for("main.tables"))
@@ -191,6 +204,9 @@ def switch_effect(event_id: int):
     conn = get_db()
     try:
         result = core.effect_switch(conn, event_id)
+    except core.ConcurrentOperationError as exc:
+        flash(f"换表未办理：{exc}。当前生效表与航次数据均未改变，请稍后重新提交。", "error")
+        return redirect(url_for("main.switches"))
     except core.MetroError as exc:
         flash(f"换表生效中止：{exc}", "error")
         return redirect(url_for("main.switches"))
@@ -228,6 +244,8 @@ def switch_cancel(event_id: int):
     try:
         core.cancel_switch(get_db(), event_id)
         flash("已撤回本次换表准备，新表作废，继续使用原生效表。", "info")
+    except core.ConcurrentOperationError as exc:
+        flash(f"撤回来办理：{exc}。换表准备仍待生效，请稍后重试。", "error")
     except core.MetroError as exc:
         flash(str(exc), "error")
     return redirect(url_for("main.switches"))
@@ -269,6 +287,9 @@ def voyage_create():
             pre=pre,
             post=post,
         )
+    except core.ConcurrentOperationError as exc:
+        flash(f"航次未登记：{exc}。请稍后重新提交，已保存的数据不受影响。", "error")
+        return render_template("voyage_form.html", form=form, error=str(exc)), 409
     except core.MetroError as exc:
         flash(str(exc), "error")
         return render_template("voyage_form.html", form=form, error=str(exc)), 400
@@ -321,6 +342,9 @@ def voyage_update(voyage_id: int):
         pre = _reading_from_form(request.form, "pre")
         post = _reading_from_form(request.form, "post")
         result = core.update_readings(get_db(), voyage_id, pre, post)
+    except core.ConcurrentOperationError as exc:
+        flash(f"修正未保存：{exc}。原读数与出数未改变，请稍后重新提交。", "error")
+        return redirect(url_for("main.voyage_detail", voyage_id=voyage_id))
     except core.MetroError as exc:
         flash(str(exc), "error")
         return redirect(url_for("main.voyage_detail", voyage_id=voyage_id))
@@ -344,6 +368,9 @@ def voyage_handover(voyage_id: int):
             operator=request.form.get("operator", "").strip(),
             note=request.form.get("note", "").strip(),
         )
+    except core.ConcurrentOperationError as exc:
+        flash(f"交接未办理：{exc}。本航次仍为未交接，原数据与快照均未改变，请稍后重新提交。", "error")
+        return redirect(url_for("main.voyage_detail", voyage_id=voyage_id))
     except core.MetroError as exc:
         flash(str(exc), "error")
         return redirect(url_for("main.voyage_detail", voyage_id=voyage_id))

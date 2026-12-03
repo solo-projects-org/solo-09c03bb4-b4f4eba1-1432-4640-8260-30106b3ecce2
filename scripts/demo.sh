@@ -18,10 +18,10 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> [1/4] 构建镜像并启动服务（docker compose up -d --build）"
+echo "==> [1/5] 构建镜像并启动服务（docker compose up -d --build）"
 docker compose up -d --build
 
-echo "==> [2/4] 等待 /healthz 就绪"
+echo "==> [2/5] 等待 /healthz 就绪"
 ready=0
 for i in $(seq 1 60); do
   if docker compose exec -T web python -c \
@@ -39,11 +39,14 @@ if [[ "$ready" -ne 1 ]]; then
   exit 1
 fi
 
-echo "==> [3/4] 重置并灌入样例数据（换表 + 交接全链路）"
+echo "==> [3/5] 重置并灌入样例数据（换表 + 交接全链路）"
 docker compose exec -T web python scripts/seed_demo.py --reset
 
-echo "==> [4/4] 运行 HTTP 端到端自测"
+echo "==> [4/5] 运行 HTTP 端到端自测"
 docker compose exec -T web python scripts/selftest_http.py
+
+echo "==> [5/5] 演示换表与航次操作同时提交（并发一致性）"
+docker compose exec -T web python scripts/concurrency_demo.py
 
 cat <<'EOF'
 
@@ -56,6 +59,7 @@ cat <<'EOF'
    水尺表        http://localhost:8000/tables
    单舷查数      http://localhost:8000/lookup
 
+ 并发演示：docker compose exec -T web python scripts/concurrency_demo.py
  停止：./scripts/demo.sh --down   （数据库在宿主 ./data/metrology.db）
 ====================================================================
 EOF

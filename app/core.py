@@ -11,14 +11,17 @@
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import io
 import json
 import math
 import re
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 CAL_DENSITY_DEFAULT = 1.025
 BOUND_EPS = 1e-9  # 米，仅用于消除十进制浮点的边界误差
@@ -51,6 +54,74 @@ class DraftOutOfRange(CalcError):
 
 class WorkflowError(MetroError):
     pass
+
+
+class ConcurrentOperationError(WorkflowError):
+    """同一时刻另有计量员正在换表或办理航次，操作未执行，可等候后重试。"""
+
+
+# ---------------------------------------------------------------------------
+# 串行化：换表与航次操作共用一把底层写锁
+# ---------------------------------------------------------------------------
+# SQLite 只是个存储层；真正的互斥靠“同一时刻只有一个业务事务在跑”。
+# 这里用进程内可重入锁（Flask 单 worker + 线程由 gunicorn 运行；脚本/测试可跨线程/跨连接共用），
+# 再用 BEGIN IMMEDIATE 让多进程部署时也由数据库层面串行化写事务，避免两个事务各读各写。
+_WRITE_LOCK = threading.RLock()
+_WRITE_LOCK_TIMEOUT = 5.0  # 秒；先短暂等候对方事务，超时则明确提示“稍后重试”
+
+
+def _is_lock_error(exc: BaseException) -> bool:
+    """SQLite 在拿不到 IMMEDIATE 写锁时抛出的错误（busy/locked）。"""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+@contextmanager
+def exclusive_work(conn: sqlite3.Connection):
+    """换表、登记、修正、交接等写操作的唯一入口。
+
+    在锁内以 `BEGIN IMMEDIATE` 开启写事务，读写都发生在同一快照里：
+    其他连接要么等锁，要么在拿不到锁时明确失败，绝不会出现“换表读到半套航次状态”
+    或“航次读到半套换表状态”。业务函数自身不再 commit/rollback，由本上下文统一收口。
+    短暂争用会等候（最多 _WRITE_LOCK_TIMEOUT 秒），仍拿不到则抛出可提示重试的并发错误。
+    """
+    if not _WRITE_LOCK.acquire(timeout=_WRITE_LOCK_TIMEOUT):
+        raise ConcurrentOperationError(
+            "另一项换表/航次操作仍在提交，本次操作未执行，请稍候重试"
+        )
+    try:
+        owns_tx = not conn.in_transaction
+        if owns_tx:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if _is_lock_error(exc):
+                    raise ConcurrentOperationError(
+                        "另一项换表/航次操作仍在提交，本次操作未执行，请稍候重试"
+                    ) from exc
+                raise
+        try:
+            yield conn
+        except BaseException:
+            if owns_tx:
+                conn.rollback()
+            raise
+        else:
+            if owns_tx:
+                conn.commit()
+    finally:
+        _WRITE_LOCK.release()
+
+
+def serialize_work(func: Callable[..., Any]) -> Callable[..., Any]:
+    """给已带事务的写操作套上同一个串行化上下文（不重复开启事务时可嵌套使用）。"""
+    @functools.wraps(func)
+    def wrapper(conn: sqlite3.Connection, *args, **kwargs):
+        with exclusive_work(conn):
+            return func(conn, *args, **kwargs)
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +367,14 @@ def active_table(conn: sqlite3.Connection) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def _assert_active_matches(conn: sqlite3.Connection, event: sqlite3.Row) -> sqlite3.Row:
+    """校验当前生效表仍是该换表事件准备时的原表，防止事件与现状错配。"""
+    active = active_table(conn)
+    if active is None or active["id"] != event["old_table_id"]:
+        raise WorkflowError("原生效表与换表记录不一致，为安全起见已中止，请人工核查")
+    return active
+
+
 def get_table(conn: sqlite3.Connection, table_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM table_versions WHERE id=?", (table_id,)).fetchone()
 
@@ -346,6 +425,7 @@ def next_version_no(conn: sqlite3.Connection) -> str:
     return f"T-{n:03d}"
 
 
+@serialize_work
 def create_table_version(
     conn: sqlite3.Connection,
     *,
@@ -360,6 +440,9 @@ def create_table_version(
 
     系统中尚无生效表时，该表直接成为生效底数；否则建立一条 prepared 换表事件，
     新表暂不生效，期间业务仍用原表。
+
+    整个“检查当前生效表 → 检查有无待生效事件 → 建表/建事件”在同一写事务中完成，
+    与换表生效、航次登记、交接互斥，不会出现两次并发准备各建一个待生效事件。
     """
     version_no = (version_no or "").strip() or next_version_no(conn)
     if density_cal <= 0:
@@ -414,11 +497,9 @@ def create_table_version(
             )
             event_id = ev.lastrowid
         except sqlite3.IntegrityError as exc:
-            conn.rollback()
             raise WorkflowError("已存在待生效换表，不能重复准备") from exc
         event = conn.execute("SELECT * FROM switch_events WHERE id=?", (event_id,)).fetchone()
 
-    conn.commit()
     table = get_table(conn, table_id)
     return {"table": table, "event": event, "activated": status == "active"}
 
@@ -444,10 +525,12 @@ def list_voyages(conn: sqlite3.Connection, status: str = "all") -> list[dict[str
                rp.non_cargo AS pre_non_cargo, rp.disp_table AS pre_disp_table,
                rp.disp_corrected AS pre_disp_corrected, rp.cargo_weight AS pre_cargo,
                rp.calc_status AS pre_status, rp.calc_error AS pre_error,
+               rp.table_id AS pre_table_id,
                ro.draft AS post_draft, ro.density_meas AS post_density,
                ro.non_cargo AS post_non_cargo, ro.disp_table AS post_disp_table,
                ro.disp_corrected AS post_disp_corrected, ro.cargo_weight AS post_cargo,
-               ro.calc_status AS post_status, ro.calc_error AS post_error
+               ro.calc_status AS post_status, ro.calc_error AS post_error,
+               ro.table_id AS post_table_id
         FROM voyages v
         LEFT JOIN table_versions t ON t.id = v.table_id
         LEFT JOIN readings rp ON rp.voyage_id = v.id AND rp.phase = 'pre'
@@ -573,6 +656,7 @@ def _error_is_range(msg: str | None) -> bool:
     return bool(msg and "超出水尺表界" in msg)
 
 
+@serialize_work
 def create_voyage(
     conn: sqlite3.Connection,
     *,
@@ -583,7 +667,11 @@ def create_voyage(
     pre: dict[str, float],
     post: dict[str, float],
 ) -> dict[str, Any]:
-    """登记一个航次并立即按当前生效表查数。"""
+    """登记一个航次并立即按当前生效表查数。
+
+    登记与“取当前生效表 + 查数 + 写回”在同一写事务内完成：
+    若换表先提交，这里读到新表并按新表出数；若登记先提交，换表会把这趟未交接航次一起纳入批量校验。
+    """
     voyage_code = (voyage_code or "").strip()
     ship_name = (ship_name or "").strip()
     if not voyage_code:
@@ -619,20 +707,22 @@ def create_voyage(
                 (vid, phase, data["draft"], data["density_meas"], data["non_cargo"]),
             )
         result = calc_voyage(conn, vid, table_id=current["id"], persist=True)
-        conn.commit()
     except sqlite3.IntegrityError as exc:
-        conn.rollback()
         raise WorkflowError(f"航次登记失败（可能航次号重复）：{exc}") from exc
     return {"voyage": get_voyage(conn, vid), "result": result}
 
 
+@serialize_work
 def update_readings(
     conn: sqlite3.Connection,
     voyage_id: int,
     pre: dict[str, float],
     post: dict[str, float],
 ) -> dict[str, Any]:
-    """修正已录入的校正吃水/密度/非货物重并重新查数（仅未交接航次）。"""
+    """修正已录入的校正吃水/密度/非货物重并重新查数（仅未交接航次）。
+
+    修正后按“该航次当前表版”重出数（若该航次已被换表切到新表，就继续用新表）。
+    """
     voyage = get_voyage(conn, voyage_id)
     if voyage is None:
         raise WorkflowError("航次不存在")
@@ -648,8 +738,7 @@ def update_readings(
             (data["draft"], data["density_meas"], data["non_cargo"], voyage_id, phase),
         )
     conn.execute("UPDATE voyages SET updated_at=? WHERE id=?", (ts, voyage_id))
-    result = calc_voyage(conn, voyage_id, persist=True)
-    conn.commit()
+    result = calc_voyage(conn, voyage_id, table_id=voyage["table_id"], persist=True)
     return result
 
 
@@ -681,13 +770,19 @@ def get_handover(conn: sqlite3.Connection, handover_id: int) -> dict[str, Any] |
     return dict(r) if r else None
 
 
+@serialize_work
 def handover_voyage(
     conn: sqlite3.Connection,
     voyage_id: int,
     operator: str,
     note: str,
 ) -> dict[str, Any]:
-    """办理交接：按“当时生效表”重新出数并固化快照，此后可回查表版号与两次排水量。"""
+    """办理交接：按“当时生效表”重新出数并固化快照，此后可回查表版号与两次排水量。
+
+    交接与换表共用一把写锁：交接先提交，本次快照锁定交接时的原表、读数与出数，
+    换表生效随后只看未交接航次，不会改动它；换表先提交，本航次已按新表出数，
+    交接快照即为新表版。
+    """
     voyage = get_voyage(conn, voyage_id)
     if voyage is None:
         raise WorkflowError("航次不存在")
@@ -701,7 +796,6 @@ def handover_voyage(
     # 以交接当时的生效表为准重新计算，确保快照与现行口径一致
     result = calc_voyage(conn, voyage_id, table_id=current["id"], persist=True)
     if not result["ok"]:
-        conn.commit()
         raise WorkflowError(
             "该航次存在拒算或录入不完整，不能交接：" + "；".join(result["errors"])
         )
@@ -753,7 +847,6 @@ def handover_voyage(
         "UPDATE voyages SET status='handed_over', handed_at=?, handover_id=?, updated_at=? WHERE id=?",
         (ts, hid, ts, voyage_id),
     )
-    conn.commit()
     return get_handover(conn, hid)
 
 
@@ -774,20 +867,37 @@ def _stored_discharge(conn: sqlite3.Connection, voyage_id: int) -> float | None:
     return r["d"] if r and r["d"] is not None else None
 
 
-def effect_switch(conn: sqlite3.Connection, event_id: int) -> dict[str, Any]:
-    """换表生效：先对全部未交接航次用新表试算；任一趟无法换算则整次退回原表。"""
+def _claim_switch_event(
+    conn: sqlite3.Connection, event_id: int, action: str = "执行生效"
+) -> sqlite3.Row:
+    """在已进入写事务的前提下读取换表事件，校验它仍是可办理的待生效状态。
+
+    任何并发的登记/修正/交接都排在同一个写锁后面，本函数读到的航次集合与读数就是本事务的最终依据。
+    """
     event = conn.execute("SELECT * FROM switch_events WHERE id=?", (event_id,)).fetchone()
     if event is None:
         raise WorkflowError("换表事件不存在")
     if event["status"] != "prepared":
-        raise WorkflowError(f"该换表准备当前状态为“{event['status']}”，不能执行生效")
+        raise WorkflowError(
+            f"该换表准备当前状态为“{event['status']}”，不能{action}（可能已被其他计量员办理）"
+        )
+    return event
+
+
+@serialize_work
+def effect_switch(conn: sqlite3.Connection, event_id: int) -> dict[str, Any]:
+    """换表生效：先对全部未交接航次用新表试算；任一趟无法换算则整次退回原表。
+
+    试算与落库在同一写事务、同一时刻快照内完成：本函数看到的“未交接航次及其已保存读数”
+    就是要生效的全部依据，不会因为另一位计量员在中间登记/修正/交接而漏算或多算。
+    成功时这些未交接航次与新表状态一次提交；失败时整次换表退回，事务回滚，原表与航次操作原样保留。
+    """
+    event = _claim_switch_event(conn, event_id)
 
     new_table = get_table(conn, event["new_table_id"])
-    old_table = active_table(conn)
+    old_table = _assert_active_matches(conn, event)
     if new_table is None:
         raise WorkflowError("待生效的新表不存在")
-    if old_table is None or old_table["id"] != event["old_table_id"]:
-        raise WorkflowError("原生效表与换表记录不一致，为安全起见已中止，请人工核查")
 
     new_rows = table_rows(conn, new_table["id"])
     open_voyages = conn.execute(
@@ -830,7 +940,6 @@ def effect_switch(conn: sqlite3.Connection, event_id: int) -> dict[str, Any]:
             "UPDATE table_versions SET status='rolled_back', closed_at=? WHERE id=?",
             (ts, new_table["id"]),
         )
-        conn.commit()
         return {
             "ok": False,
             "event_id": event_id,
@@ -843,39 +952,34 @@ def effect_switch(conn: sqlite3.Connection, event_id: int) -> dict[str, Any]:
 
     # —— 全部可换算：新表生效，所有未交接航次一起按新表出数 ——
     changes: list[dict[str, Any]] = []
-    try:
-        for v in open_voyages:
-            old_discharge = _stored_discharge(conn, v["id"])
-            res = calc_voyage(conn, v["id"], table_id=new_table["id"], persist=True)
-            changes.append({
-                "voyage_code": v["voyage_code"],
-                "ship_name": v["ship_name"],
-                "old_discharge": old_discharge,
-                "new_discharge": res["discharge"],
-            })
-        conn.execute(
-            "UPDATE table_versions SET status='active', activated_at=? WHERE id=?",
-            (ts, new_table["id"]),
-        )
-        conn.execute(
-            "UPDATE table_versions SET status='superseded', closed_at=? WHERE id=?",
-            (ts, old_table["id"]),
-        )
-        conn.execute(
-            """
-            UPDATE switch_events SET
-                status='effective', reason='全部未交接航次校验通过，新表已生效',
-                effected_at=?, closed_at=?, open_voyage_count=?, affected_count=?,
-                detail_json=?
-            WHERE id=?
-            """,
-            (ts, ts, len(open_voyages), len(open_voyages),
-             json_dumps({"changes": changes, "checks": checks}), event_id),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+    for v in open_voyages:
+        old_discharge = _stored_discharge(conn, v["id"])
+        res = calc_voyage(conn, v["id"], table_id=new_table["id"], persist=True)
+        changes.append({
+            "voyage_code": v["voyage_code"],
+            "ship_name": v["ship_name"],
+            "old_discharge": old_discharge,
+            "new_discharge": res["discharge"],
+        })
+    conn.execute(
+        "UPDATE table_versions SET status='active', activated_at=? WHERE id=?",
+        (ts, new_table["id"]),
+    )
+    conn.execute(
+        "UPDATE table_versions SET status='superseded', closed_at=? WHERE id=?",
+        (ts, old_table["id"]),
+    )
+    conn.execute(
+        """
+        UPDATE switch_events SET
+            status='effective', reason='全部未交接航次校验通过，新表已生效',
+            effected_at=?, closed_at=?, open_voyage_count=?, affected_count=?,
+            detail_json=?
+        WHERE id=?
+        """,
+        (ts, ts, len(open_voyages), len(open_voyages),
+         json_dumps({"changes": changes, "checks": checks}), event_id),
+    )
 
     return {
         "ok": True,
@@ -887,13 +991,10 @@ def effect_switch(conn: sqlite3.Connection, event_id: int) -> dict[str, Any]:
     }
 
 
+@serialize_work
 def cancel_switch(conn: sqlite3.Connection, event_id: int, reason: str = "人工撤回换表准备") -> dict[str, Any]:
     """人工取消待生效准备：新表作废，原表继续生效。"""
-    event = conn.execute("SELECT * FROM switch_events WHERE id=?", (event_id,)).fetchone()
-    if event is None:
-        raise WorkflowError("换表事件不存在")
-    if event["status"] != "prepared":
-        raise WorkflowError(f"该换表准备当前状态为“{event['status']}”，不能撤回")
+    event = _claim_switch_event(conn, event_id, action="撤回")
     ts = now_str()
     conn.execute(
         "UPDATE switch_events SET status='cancelled', reason=?, closed_at=? WHERE id=?",
@@ -903,7 +1004,6 @@ def cancel_switch(conn: sqlite3.Connection, event_id: int, reason: str = "人工
         "UPDATE table_versions SET status='discarded', closed_at=? WHERE id=?",
         (ts, event["new_table_id"]),
     )
-    conn.commit()
     return {"ok": True, "event_id": event_id}
 
 
